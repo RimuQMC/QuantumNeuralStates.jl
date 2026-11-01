@@ -126,6 +126,9 @@ subtracted before exponentiating, so every term is `≤ 1` and the largest is ex
 ## Note
 A parent without off-diagonals leaves `addrs_m[b]` unchanged.
 """
+ctmc_state_proposal!(::Nothing, addrs_m, addrs_n, addrs_m_all, offsets, distro, rand_vals) =
+    ctmc_state_proposal!(addrs_m, addrs_m_all, offsets, distro, rand_vals)
+
 function ctmc_state_proposal!(addrs_m, addrs_m_all, offsets, distro, rand_vals)
     Random.rand!(rand_vals)                     # in place, on the device
     backend = KernelAbstractions.get_backend(rand_vals)
@@ -165,6 +168,65 @@ end
             end
         end
         addrs_m[b] = addrs_m_all[k, b]
+    end
+end
+
+function ctmc_state_proposal!(rep::Replicas, addrs_m, addrs_n, addrs_m_all, offsets, distro, rand_vals)
+    Random.rand!(rand_vals)                                   # (B,) one number per walker
+    backend = KernelAbstractions.get_backend(rand_vals)
+    _ctmc_proposal_replicas_kernel!(backend)(addrs_m, addrs_n, addrs_m_all, offsets, distro,
+                                             rand_vals, rep.B, rep.R; ndrange = rep.B)
+    return nothing
+end
+
+@kernel function _ctmc_proposal_replicas_kernel!(addrs_m, @Const(addrs_n), @Const(addrs_m_all),
+                                                 @Const(offsets), @Const(distro),
+                                                 @Const(rand_vals), B, R)
+    b = @index(Global, Linear)                     # walker
+
+    # 0) start from the current tuple: unchosen replicas stay unchanged
+    for r in 1:R
+        p = (r - 1) * B + b
+        addrs_m[p] = addrs_n[p]
+    end
+
+    # 1) maximum log-weight over all R segments of this walker
+    mx = -Inf32
+    for r in 1:R
+        p = (r - 1) * B + b
+        for g in (_column_start(offsets, p) + 1):Int(offsets[p])
+            mx = max(mx, distro[g])
+        end
+    end
+
+    if mx > -Inf32                                 # at least one possible move
+        # 2) stabilized total over all segments
+        tot = 0f0
+        for r in 1:R
+            p = (r - 1) * B + b
+            for g in (_column_start(offsets, p) + 1):Int(offsets[p])
+                tot += exp(distro[g] - mx)
+            end
+        end
+
+        # 3) inverse CDF across the R segments
+        target = rand_vals[b] * tot
+        cumul = 0f0
+        found = false
+        p_sel = 0; k_sel = 0                       # chosen parent and its row in addrs_m_all
+        for r in 1:R
+            p = (r - 1) * B + b
+            start = _column_start(offsets, p)
+            for g in (start + 1):Int(offsets[p])
+                w = exp(distro[g] - mx)
+                if w > 0f0 && !found
+                    p_sel = p; k_sel = g - start   # also serves as the rounding fallback
+                    cumul += w
+                    found = cumul >= target
+                end
+            end
+        end
+        addrs_m[p_sel] = addrs_m_all[k_sel, p_sel]   # replace only the chosen replica
     end
 end
 
