@@ -123,7 +123,7 @@ end
 
 function log_psi!(::LogPsi, rep::Replicas, ansatz, vals::AbstractArray{T}) where {T}
     out1 = view(vals, 1:rep.J, :)                         # (J, N)
-    out1 .= out1 .- ansatz.logψ_centering
+    out1 .= out1 .- rep.logψ_centering
     return out1, one(T)
 end
 
@@ -134,6 +134,11 @@ end
 
 function init_gradient_seed!(::LogPsi, ::Nothing, ansatz, seed)
     # fill!(seed, one(T)) - seed filled with ones() in initialisation in JacobianBuffer
+    return seed
+end
+
+function init_gradient_seed!(::LogPsi, rep::Replicas, ansatz, seed)
+    fill!(seed, one(eltype(seed)))
     return seed
 end
 
@@ -172,7 +177,7 @@ function log_psi!(::LogPsiSignTanh, rep::Replicas, ansatz, vals::AbstractArray{T
     J = rep.J
     out1 = view(vals, 1:2:2J, :)                          # (J, N)  → log|ψ_j|
     out2 = view(vals, 2:2:2J, :)                          # (J, N)  → sign ψ_j
-    out1 .= (out1 .+ log.(max.(abs.(out2), floatmin(T)))) .- ansatz.logψ_centering
+    out1 .= (out1 .+ log.(max.(abs.(out2), floatmin(T)))) .- rep.logψ_centering
     out2 .= sign.(out2)
     return out1, out2
 end

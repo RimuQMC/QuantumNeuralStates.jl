@@ -235,17 +235,18 @@ function _build_opt_buffer(phase, n_params, ansatz, var_track, s_track)
     d_loose = phase.d_loose
     d_tight = phase.d_tight
     ρ = phase.ρ
+    B = ansatz.B
 
-    if opt === :minSR return :minSR, minSRBuffer(ansatz.model.batch, n_params, ansatz; 
+    if opt === :minSR return :minSR, minSRBuffer(B, n_params, ansatz; 
                                                  velocity=false, β=0.9f0,  
                                                  d_loose=d_loose, d_tight=d_tight, ρ=ρ,
                                                  var_track=var_track, s_track=s_track), vmc
-    elseif opt === :minSR_momentum return :minSR, minSRBuffer(ansatz.model.batch, n_params, ansatz; 
+    elseif opt === :minSR_momentum return :minSR, minSRBuffer(B, n_params, ansatz; 
                                                               velocity=true,  β=0.9f0,
                                                               d_loose=d_loose, d_tight=d_tight, ρ=ρ,
                                                               var_track=var_track, s_track=s_track), vmc
-    elseif opt === :descent return :descent, DescentBuffer(ansatz.model.batch, n_params, ansatz), vmc
-    elseif opt === :adam return :adam, AdamBuffer(ansatz.model.batch, n_params, ansatz; 
+    elseif opt === :descent return :descent, DescentBuffer(B, n_params, ansatz), vmc
+    elseif opt === :adam return :adam, AdamBuffer(B, n_params, ansatz; 
                                                   β1=0.9f0, β2=0.999f0, ε=1f-3), vmc
     else error("Unknown optimiser: $opt")
     end

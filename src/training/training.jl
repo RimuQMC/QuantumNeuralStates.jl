@@ -43,8 +43,9 @@ function run_training_loop(H, ansatz, addr, phases::Vector{TrainingPhase};
             fill(addr, ansatz.model.batch) # fill whole batch with same starting address
         end
     else
-        # addrs_random(H, addr, steps)
-        fill(addr, ansatz.model.batch) # fill whole batch with same starting address
+        active_range = ansatz.truncation === nothing ? (1:num_modes(addr)) : ansatz.truncation.keep
+        addrs_random(H, addr, ansatz.model.batch; active = active_range)
+        # fill(addr, ansatz.model.batch) # fill whole batch with same starting address
         # this is prefered as the neural network randomly sample anyway at the 
         # beginning and also it is necessary for input truncation to work
     end

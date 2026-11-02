@@ -26,18 +26,23 @@ device of `ansatz.model` (CPU or GPU), except `accepted` and the host scratch `m
 """
 mutable struct VMCBuffer{A, VA<:AbstractVector{A},
                          GRA<:GPUGrowRowBuffer, GRF<:GPUGrowRowBuffer, GC<:GPUGrowColumnBuffer,
-                         BAI<:AbstractArray{Int32}, BAF<:AbstractArray{Float32}}
-    addrs_m::VA                     # (B,)    proposed addresses
-    addrs_offdiag_buf::GRA          # (K, B)  off-diagonal addresses
+                         BAI<:AbstractArray{Int32}, BAF<:AbstractArray{Float32},
+                         BAB<:AbstractVector{Bool}}
+    # --- per parent (NN column): P=R*B -----------------------------------------
+    addrs_m::VA                     # (P,)    proposed addresses (full tuple per walker)
+    addrs_offdiag_buf::GRA          # (K, P)  off-diagonal addresses
     vals_offdiag_buf::GC            # (out_dim, n) network outputs of the off-diagonals
-    ham_offdiag_buf::GRF            # (K, B)  off-diagonal matrix elements
-    ham_diag::BAF                   # (B,)    diagonal elements H_nn
-    start::Bool                     # when to start E_loc calculations (after thermalisation)
-    offsets::BAI                    # (B,)    cumulative number of off-diagonals
-    E_locs::BAF                     # (B,)    local energies
-    accepted::AbstractVector{Bool}  # (B,)    for metropolis acceptance
+    ham_offdiag_buf::GRF            # (K, P)  off-diagonal matrix elements
+    ham_diag::BAF                   # (P,)    diagonal elements H_nn
+    offsets::BAI                    # (P,)    cumulative number of off-diagonals
+
+    # --- per walker: B ---------------------------------------------------------
+    E_locs::BAF                     # (B,)    local energies (also rand_vals in CTMC)
+    accepted::BAB                   # (B,)    acceptance decision per walker
     median_cpu::Vector{Float32}     # (B,)    host scratch for the E_loc median
-    weights::BAF                    # (B,)    holds sampler weights
+    weights::BAF                    # (B,)    sampler weights
+
+    start::Bool                     # when to start E_loc calculations (after thermalisation)
 
     # outside VMC use
     block_idx::Int
@@ -45,7 +50,9 @@ mutable struct VMCBuffer{A, VA<:AbstractVector{A},
     variance::BAF                   # (1,)
 end
 function VMCBuffer(ansatz, addr; K_init = nothing)
-    batch = ansatz.model.batch
+    B = ansatz.B
+    R = ansatz.R
+    P = B*R
     model_z = last(ansatz.model.layers).z
     out_dim = size(model_z, 1)
     A = typeof(addr)
@@ -64,26 +71,29 @@ function VMCBuffer(ansatz, addr; K_init = nothing)
     end
     K0 = max(Int(K0), 1)
 
+    # --- per parent ------------------------------------------------------------
     # proposed addresses: initialised with a valid address, never garbage
-    addrs_m = KernelAbstractions.allocate(backend, A, batch)
+    addrs_m = KernelAbstractions.allocate(backend, A, P)
     fill!(addrs_m, addr)
 
     # off-diagonals: (K, B), grow in K
-    addrs_offdiag_buf = GPUGrowRowBuffer(backend, A, K0, (batch,))
-    ham_offdiag_buf = GPUGrowRowBuffer(backend, T, K0, (batch,))
+    addrs_offdiag_buf = GPUGrowRowBuffer(backend, A, K0, (P,))
+    ham_offdiag_buf = GPUGrowRowBuffer(backend, T, K0, (P,))
 
     # network outputs of the off-diagonals: (out_dim, n), grow in n
-    vals_offdiag_buf = GPUGrowColumnBuffer(backend, T, (out_dim,), K0 * batch)
+    vals_offdiag_buf = GPUGrowColumnBuffer(backend, T, (out_dim,), K0 * P)
 
-    ham_diag = KernelAbstractions.zeros(backend, T, batch)
-    offsets = KernelAbstractions.zeros(backend, Int32, batch)
-    E_locs = KernelAbstractions.zeros(backend, T, batch)
-    accepted = KernelAbstractions.zeros(backend, Bool, batch)
-    median_cpu = Vector{Float32}(undef, batch)
+    ham_diag = KernelAbstractions.zeros(backend, T, P)
+    offsets = KernelAbstractions.zeros(backend, Int32, P)
+
+    # --- per walker ------------------------------------------------------------
+    E_locs = KernelAbstractions.zeros(backend, T, B)
+    accepted = KernelAbstractions.zeros(backend, Bool, B)
+    median_cpu = Vector{Float32}(undef, B)
+    weights = KernelAbstractions.zeros(backend, T, B)
 
     E_mean = KernelAbstractions.zeros(backend, T, 1)
     variance = KernelAbstractions.zeros(backend, T, 1)
-    weights = KernelAbstractions.zeros(backend, T, batch)
 
     start = false
 
@@ -93,10 +103,11 @@ function VMCBuffer(ansatz, addr; K_init = nothing)
     GC = typeof(vals_offdiag_buf)
     BAI = typeof(offsets)
     BAF = typeof(ham_diag)
+    BAB = typeof(accepted)
 
-    return VMCBuffer{A,VA,GRA,GRF,GC,BAI,BAF}(
-                addrs_m, addrs_offdiag_buf, vals_offdiag_buf, ham_offdiag_buf, ham_diag,
-                start, offsets, E_locs, accepted, median_cpu, weights, 1, E_mean, variance)
+    return VMCBuffer{A,VA,GRA,GRF,GC,BAI,BAF,BAB}(
+                addrs_m, addrs_offdiag_buf, vals_offdiag_buf, ham_offdiag_buf, ham_diag, offsets,
+                E_locs, accepted, median_cpu, weights, start, 1, E_mean, variance)
 end
 
 Base.show(io::IO, ::MIME"text/plain", ::VMCBuffer) = print(io, "VMCBuffer")
@@ -126,108 +137,79 @@ subtracted before exponentiating, so every term is `≤ 1` and the largest is ex
 ## Note
 A parent without off-diagonals leaves `addrs_m[b]` unchanged.
 """
-ctmc_state_proposal!(::Nothing, addrs_m, addrs_n, addrs_m_all, offsets, distro, rand_vals) =
-    ctmc_state_proposal!(addrs_m, addrs_m_all, offsets, distro, rand_vals)
 
-function ctmc_state_proposal!(addrs_m, addrs_m_all, offsets, distro, rand_vals)
-    Random.rand!(rand_vals)                     # in place, on the device
+"""
+    ctmc_state_proposal!(rep, addrs_m, addrs_n, addrs_m_all, offsets, m_logD, rand_vals)
+
+Per walker b: sample one move X_b → X' over all R replica segments with
+probability ∝ |D(X')|, and write the full new tuple into `addrs_m` (R·B).
+`n_logD` is not needed: it is the same for all moves of a walker and cancels.
+`rand_vals` (B,) is overwritten with uniforms (E_locs can be reused).
+"""
+function ctmc_state_proposal!(ansatz, addrs_m, addrs_n, addrs_m_all, offsets, m_logD, rand_vals)
+    R, B = ansatz.R, ansatz.B
+    Random.rand!(rand_vals)     # (B,) one uniform per walker
     backend = KernelAbstractions.get_backend(rand_vals)
-    _ctmc_proposal_kernel!(backend)(addrs_m, addrs_m_all, offsets, distro, rand_vals;
-                                    ndrange = length(addrs_m))
-    return nothing
+    _ctmc_proposal_kernel!(backend)(addrs_m, addrs_n, addrs_m_all, offsets,
+                                    m_logD, rand_vals, B, R; ndrange = B)
+    return addrs_m
 end
 
-@kernel function _ctmc_proposal_kernel!(addrs_m, @Const(addrs_m_all), @Const(offsets),
-                                        @Const(distro), @Const(rand_vals))
-    b = @index(Global, Linear)                  # parent
-    start = _column_start(offsets, b)           # stream positions before parent b
-    stop = Int(offsets[b])                      # last stream position of parent b
+@kernel function _ctmc_proposal_kernel!(addrs_m, @Const(addrs_n), @Const(addrs_m_all),
+                                        @Const(offsets), @Const(m_logD),
+                                        @Const(rand_vals), B, R)
+    b = @index(Global, Linear)
+    T = eltype(m_logD)
 
-    if stop > start                             # parent has off-diagonals
-        # 1) maximum of this parent's log-weights
-        mx = -Inf32
-        for g in (start + 1):stop
-            mx = max(mx, distro[g])
-        end
-
-        # 2) stabilized total: every term ≤ 1
-        tot = 0f0
-        for g in (start + 1):stop
-            tot += exp(distro[g] - mx)
-        end
-
-        # 3) inverse CDF on the same shifted terms
-        target = rand_vals[b] * tot
-        cumul = 0f0
-        k = stop - start                   # fallback: last off-diagonal (rounding)
-        for g in (start + 1):stop
-            cumul += exp(distro[g] - mx)
-            if cumul >= target
-                k = g - start                   # row of addrs_m_all in column b
-                break
-            end
-        end
-        addrs_m[b] = addrs_m_all[k, b]
-    end
-end
-
-function ctmc_state_proposal!(rep::Replicas, addrs_m, addrs_n, addrs_m_all, offsets, distro, rand_vals)
-    Random.rand!(rand_vals)                                   # (B,) one number per walker
-    backend = KernelAbstractions.get_backend(rand_vals)
-    _ctmc_proposal_replicas_kernel!(backend)(addrs_m, addrs_n, addrs_m_all, offsets, distro,
-                                             rand_vals, rep.B, rep.R; ndrange = rep.B)
-    return nothing
-end
-
-@kernel function _ctmc_proposal_replicas_kernel!(addrs_m, @Const(addrs_n), @Const(addrs_m_all),
-                                                 @Const(offsets), @Const(distro),
-                                                 @Const(rand_vals), B, R)
-    b = @index(Global, Linear)                     # walker
-
-    # 0) start from the current tuple: unchosen replicas stay unchanged
+    # 0) unchosen replicas stay as old address
     for r in 1:R
         p = (r - 1) * B + b
         addrs_m[p] = addrs_n[p]
     end
 
-    # 1) maximum log-weight over all R segments of this walker
-    mx = -Inf32
+    # 1) maximum of m_logD over the R segments of walker b
+    mx = T(-Inf)
     for r in 1:R
         p = (r - 1) * B + b
         for g in (_column_start(offsets, p) + 1):Int(offsets[p])
-            mx = max(mx, distro[g])
+            mx = max(mx, m_logD[g])
         end
     end
 
-    if mx > -Inf32                                 # at least one possible move
-        # 2) stabilized total over all segments
-        tot = 0f0
+    if mx > T(-Inf)         # at least one non-singular move
+        # 2) stabilized total: every term ≤ 1  (-Inf → 0)
+        tot = zero(T)
         for r in 1:R
             p = (r - 1) * B + b
             for g in (_column_start(offsets, p) + 1):Int(offsets[p])
-                tot += exp(distro[g] - mx)
+                tot += exp(m_logD[g] - mx)
             end
         end
 
         # 3) inverse CDF across the R segments
         target = rand_vals[b] * tot
-        cumul = 0f0
-        found = false
-        p_sel = 0; k_sel = 0                       # chosen parent and its row in addrs_m_all
+        cumul  = zero(T)
+        found  = false
+        p_sel  = 0
+        k_sel  = 0
         for r in 1:R
             p = (r - 1) * B + b
             start = _column_start(offsets, p)
             for g in (start + 1):Int(offsets[p])
-                w = exp(distro[g] - mx)
-                if w > 0f0 && !found
-                    p_sel = p; k_sel = g - start   # also serves as the rounding fallback
-                    cumul += w
-                    found = cumul >= target
+                w = exp(m_logD[g] - mx)
+                w > zero(T) || continue                    # skip singular (−Inf) moves
+                p_sel = p
+                k_sel = g - start                          # last positive = rounding fallback
+                cumul += w
+                if cumul >= target
+                    found = true
+                    break                                  # exits g-loop
                 end
             end
+            found && break                                 # exits r-loop
         end
-        addrs_m[p_sel] = addrs_m_all[k_sel, p_sel]   # replace only the chosen replica
-    end
+        addrs_m[p_sel] = addrs_m_all[k_sel, p_sel]         # replace only the chosen replica
+    end                                                    # else: stuck walker, tuple unchanged
 end
 
 """
@@ -291,6 +273,22 @@ end
 end
 
 """
+    update_addresses!(rep, addrs_n, addrs_m, accepted) -> addrs_n
+
+Move accepted walkers to their proposed tuple. `addrs_m` (R·B) holds the full
+new tuple of every walker (unchosen replicas are copies of `addrs_n`), so walker b
+takes all R columns (r-1)·B + b from `addrs_m` if `accepted[b]`, or keeps all of
+them otherwise. `accepted` is (B,), one decision per walker.
+"""
+function update_addresses!(ansatz, addrs_n, addrs_m, accepted)
+    R, B = ansatz.R, ansatz.B
+    An = reshape(addrs_n, B, R)                # An[b, r] = addrs_n[(r-1)·B + b], shares memory
+    Am = reshape(addrs_m, B, R)
+    An .= ifelse.(accepted, Am, An)            # accepted (B,) broadcasts over the R replicas
+    return addrs_n
+end
+
+"""
     get_ctmc_weights!(weights, log_distro, offsets, log_psi) -> weights
 
 This function calculates the normalised CTMC holding-time weights of the batch,
@@ -313,36 +311,51 @@ where the sum runs over the valid off-diagonals `m` of parent `b`, and `log_dist
 ## Note
 A parent without off-diagonals gets weight `0`.
 """
-function get_ctmc_weights!(weights, log_distro, offsets, log_psi)
-    backend = KernelAbstractions.get_backend(weights)
-    _ctmc_weights_kernel!(backend)(weights, log_distro, offsets, log_psi;
-                                   ndrange = length(weights))
 
-    lw_max = maximum(weights)                   # batch maximum of the log-weights
-    weights .= exp.(weights .- lw_max)          # every exponent ≤ 1
+"""
+    get_ctmc_weights!(rep, weights, m_logD, offsets, n_logD) -> weights
+
+CTMC weights per walker, w_b ∝ 1 / Γ_tot(X_b), with
+Γ_tot(X_b) = Σ_{X'} |D(X')| / |D(X_b)| summed over all R replica segments.
+Normalized to Σ w_b = 1. `weights` (B,) first holds log w_b, then the weights.
+"""
+function get_ctmc_weights!(ansatz, weights, m_logD, offsets, n_logD)
+    R, B = ansatz.R, ansatz.B
+    backend = KernelAbstractions.get_backend(weights)
+    _ctmc_logweights_kernel!(backend)(weights, m_logD, offsets, n_logD, B, R; ndrange = B)
+
+    lmax = maximum(weights)                     # largest log weight
+    isfinite(lmax) || error("CTMC: a walker has no possible move (Γ_tot = 0) " *
+                            "or all walkers are singular; check truncation mask / replicas")
+    weights .= exp.(weights .- lmax)            # max weight = 1
     weights ./= sum(weights)
     return weights
 end
 
-@kernel function _ctmc_weights_kernel!(weights, @Const(log_distro), @Const(offsets), @Const(log_psi))
+@kernel function _ctmc_logweights_kernel!(weights, @Const(m_logD), @Const(offsets),
+                                          @Const(n_logD), B, R)
     b = @index(Global, Linear)
-    start = _column_start(offsets, b)
-    stop = Int(offsets[b])
+    T = eltype(m_logD)
 
-    if stop > start
-        # row maximum
-        mx = -Inf32
-        for g in (start + 1):stop
-            mx = max(mx, log_distro[g])
+    mx = T(-Inf)
+    for r in 1:R
+        p = (r - 1) * B + b
+        for g in (_column_start(offsets, p) + 1):Int(offsets[p])
+            mx = max(mx, m_logD[g])
         end
-        # stabilized sum: every term ≤ 1
-        tot = 0f0
-        for g in (start + 1):stop
-            tot += exp(log_distro[g] - mx)
+    end
+
+    if mx > T(-Inf)
+        tot = zero(T)
+        for r in 1:R
+            p = (r - 1) * B + b
+            for g in (_column_start(offsets, p) + 1):Int(offsets[p])
+                tot += exp(m_logD[g] - mx)
+            end
         end
-        weights[b] = log_psi[b] - (mx + log(tot))     # log w_b
+        weights[b] = n_logD[b] - (mx + log(tot))
     else
-        weights[b] = -Inf32                           # no off-diagonals → weight 0
+        weights[b] = T(Inf)         # stuck (tot = 0) → caught by isfinite
     end
 end
 

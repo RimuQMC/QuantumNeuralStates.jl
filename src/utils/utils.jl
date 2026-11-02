@@ -118,41 +118,34 @@ end
 
 Generates random input vector of addresses (in Rimu notation) for whole batch.
 """
-function addrs_random(ham, addr, batch)
-  cap_bool = false
-  M = num_modes(addr)
-  N = try
-        ham.mode_cutoff
-      catch
-        cap_bool = true
-        num_particles(addr)
-      end
-  tmp   = Vector{Int}(undef, M)
-  addrs = Vector{typeof(addr)}(undef, batch)
+function addrs_random(ham, addr, batch; active = 1:num_modes(addr))
+    M = num_modes(addr)
+    fixed_N = !hasproperty(ham, :mode_cutoff)              # case 2: fixed particle number
+    N = fixed_N ? num_particles(addr) : ham.mode_cutoff     # case 1: per-mode cutoff
 
-  for i in 1:batch  
-    cap = 0
-    for m in 1:length(tmp)  # number of modes
-        if cap_bool
-            remaining_modes = M - m
-            if remaining_modes == 0
-                tmp[m] = N - cap  # last mode gets whatever is left
+    tmp   = Vector{Int}(undef, M)
+    addrs = Vector{typeof(addr)}(undef, batch)
+
+    for i in 1:batch
+        fill!(tmp, 0)                                       # truncated modes stay 0
+        cap = 0
+        for (k, m) in enumerate(active)
+            if fixed_N
+                remaining_modes = length(active) - k
+                if remaining_modes == 0
+                    tmp[m] = N - cap                        # last mode gets whatever is left
+                else
+                    r = rand(0:(N - cap))
+                    tmp[m] = r
+                    cap += r
+                end
             else
-                r = rand(0:(N-cap))
-                tmp[m] = r 
-                cap += r
+                tmp[m] = rand(0:N)                          # independent, 0 … mode_cutoff
             end
-        else
-            r      = rand(0:N)
-            tmp[m] = r 
         end
+        addrs[i] = typeof(addr)(tmp)
     end
-    # a         = typeof(addr)(tmp)
-    a = Base.typename(typeof(addr)).wrapper(tmp)
-    addrs[i]  = a
-  end
-  
-  return addrs
+    return addrs
 end
 
 """
@@ -225,7 +218,7 @@ function final_elocs_statistics!(vmc_sampler, vmc_buf, jac_buf, H, addrs, ansatz
     end
 
     res = Rimu.blocking_analysis(E_t)
-    println("\nFinal VMC estimate: $n_iter measurements × $(ansatz.model.batch) walkers, every $n_skip steps")
+    println("\nFinal VMC estimate: $n_iter measurements × $(ansatz.B) walkers, every $n_skip steps")
     println(res)
     return res
 end
@@ -331,13 +324,28 @@ for example to avoid overflow in `exp(logψ)`.
 # Returns
 - The new value of `ansatz.logψ_centering`.
 """
+# function set_centering!(ansatz; first=false)
+#     if first # initialization phase / loading weights
+#         addr = starting_address(ansatz.hamiltonian)
+#         out = compute_logψ(ansatz, addr)
+#     else # training loop - centering set from last input saved in NN model::Chain
+#         out = ansatz.model(ansatz.model.x)
+#     end
+#     ansatz.logψ_centering = maximum(out)
+#     return ansatz.logψ_centering
+# end
 function set_centering!(ansatz; first=false)
-    if first # initialization phase / loading weights
-        addr = starting_address(ansatz.hamiltonian)
-        out = compute_logψ(ansatz, addr)
-    else # training loop - centering set from last input saved in NN model::Chain
-        out = ansatz.model(ansatz.model.x)
+    out = if first      # initialization phase / loading weights
+        compute_logψ(ansatz, starting_address(ansatz.hamiltonian))
+    else                # training loop - centering from last input saved in NN model::Chain
+        ansatz.model(ansatz.model.x)
     end
+    return _set_centering!(ansatz.replicas, ansatz, out)
+end
+
+# ground state: one scalar, as before
+function _set_centering!(::Nothing, ansatz, out)
     ansatz.logψ_centering = maximum(out)
     return ansatz.logψ_centering
 end
+

@@ -48,13 +48,13 @@ device = select_device()
 # -------------------------------------------------------------------
 # Quantum System
 # -------------------------------------------------------------------
-N = 255 # number of particles
+N = 10 # number of particles
 # M = 10 # number of sites
 # addr = near_uniform(BoseFS{N,M}) # Rimu
 # H = HubbardReal1D{Float32}(addr; u=0.1) # Rimu
 M = 5*5 # number of sites
 addr = BoseFS{missing, M}()                                  # phonon vacuum, variable phonon number
-H    = FroehlichPolaron{Float32}(addr; D = 2, alpha = 2, l = 5, mode_cutoff=N)
+H    = FroehlichPolaron{Float32}(addr; D = 2, alpha = 3, l = 5, mode_cutoff=N)
 
 # -------------------------------------------------------------------
 # NN Model
@@ -64,22 +64,23 @@ act = relu
 pad = Zeros()
 input = OccupationEncoding((5,5), H; device=device)
 model = Chain(input,
-              # Dense(nsites(input)*nchannels(input)=>500, tanh; batch=batch, device=device, layer_norm=true), 
-              # Dense(500=>500, tanh; batch=batch, device=device, layer_norm=true), 
-              # Dense(500=>500, tanh; batch=batch, device=device, layer_norm=true), 
-              # Dense(500=>500, tanh; batch=batch, device=device, layer_norm=true), 
-              # Dense(500=>500, tanh; batch=batch, device=device, layer_norm=true), 
+              Dense(nsites(input)*nchannels(input)=>100, tanh; batch=batch, device=device, layer_norm=true), 
+              Dense(100=>100, tanh; batch=batch, device=device, layer_norm=true), 
+              Dense(100=>100, tanh; batch=batch, device=device, layer_norm=true), 
+              # Dense(50=>50, tanh; batch=batch, device=device, layer_norm=true), 
+              Dense(100=>100, tanh; batch=batch, device=device, layer_norm=true), 
+              Dense(100=>4, (identity, tanh, identity, tanh); batch=batch, device=device, init_scale=0.001);
               # Dense(500=>1, identity; batch=batch, device=device); 
-              Conv((3,3), nchannels(input)=>32, act; batch=batch, device=device, pad=pad),
+              # Conv((3,3), nchannels(input)=>32, act; batch=batch, device=device, pad=pad),
+              # # Conv((3,3), 32=>32, act; batch=batch, device=device, pad=pad),
               # Conv((3,3), 32=>32, act; batch=batch, device=device, pad=pad),
-              Conv((3,3), 32=>32, act; batch=batch, device=device, pad=pad),
-              Conv((3,3), 32=>1, identity; batch=batch, device=device, pad=pad),
-              Pool(:sum; device=device),
-              Dense(1=>1, identity; batch=batch, device=device, init_scale=0.01);
+              # Conv((3,3), 32=>4, identity; batch=batch, device=device, pad=pad),
+              # Pool(:sum; device=device),
+              # Dense(4=>4, (identity, tanh, identity, tanh); batch=batch, device=device, init_scale=0.001);
               batch=batch, device=device)
 
-ansatz = NeuralAnsatz(LogPsi(), H, model, batch; 
-                      input_scale_func=identity, mean_field=false)#, jacobian_statistics=true, neuron_statistics=true)#; multiforward_buffer=batch*500) # NN ansatz for wave-functiwn
+ansatz = NeuralAnsatz(LogPsiSignTanh(), H, model; 
+                      input_scale_func=identity, mean_field=false, replicas=2)#, jacobian_statistics=true, neuron_statistics=true)#; multiforward_buffer=batch*500) # NN ansatz for wave-functiwn
 
 # -------------------------------------------------------------------
 # ALL TRAINING VARIABLES
@@ -91,13 +92,13 @@ phases = [
         vmc_sampler= :ctmc,
         stop       = StopBuffer(var_thr=0.001),
         η          = 0.01f0,
-        skip       = [(1, 300), (2, 50), (10, 20)],  # (epoch, B) → burnin B
+        skip       = [(1, 20), (2, 20), (10, 20)],  # (epoch, B) → burnin B
         # skip       = [(1, 20)],  # (epoch, B) → burnin B
         # truncation = 3*3,
         block_size = 10, 
         block_min  = 6, 
         patience   = 3,
-        max_epochs = 200,
+        max_epochs = 500,
     ),
     # TrainingPhase(
     #     mode       = :energy,
@@ -130,9 +131,9 @@ phases = [
 ]
 
 # filename where learned weights (and inputs) will be stored AND if I want to load saved weights (and inputs)
-SAVEFILE = "./weights/test_id_occ3_N255long_init_scale1f-2.txt"
+SAVEFILE = "./weights/test_replicas2_2.txt"
 SAVE_WEIGHTS = true
-LOADFILE = "./weights/test_id_occ2_N255long_init_scale1f-2.txt"
+LOADFILE = "./weights/test_replicas2_1.txt"
 LOAD_WEIGHTS = true
 MARKOVFILE = "MarkovChain.txt" # saving Markov Chain
 SAVE_MARKOV = false

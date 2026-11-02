@@ -43,6 +43,8 @@ include("./utils/network_health_statistics.jl")
 include("./utils/utils.jl")
 include("./utils/gpu_helpers.jl")
 include("./utils/io.jl")
+include("./replicas/replicas_helpers.jl")
+include("./replicas/replicas.jl")
 
 # Dispatch functions for Importance Sampling in Rimu
 import Rimu.DictVectors: deposit!   

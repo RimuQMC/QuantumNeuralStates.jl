@@ -1,75 +1,78 @@
 # using KernelAbstractions
 # using Statistics
 
-"""
-    calculate_local_energy!(ansatz, vmc_buf, n_logψ, n_sign)
+@inline _sgn(s::Number, i) = s
+@inline _sgn(s::AbstractArray, i) = s[i]
 
-This function calculates local energies in VMC. It is designed for dispatch on
-the type of [`AnsatzType`](@ref) as different representations of wave-function
-could require different approaches how to evaluate the equation:
+"""
+    calculate_local_energy!(ansatz, vmc_buf, n_logD, n_signD, m_logD, m_signD)
+
+This function calculates local energies in VMC. Without replicas, `D` is the
+wave-function `ψ` itself. With replicas, `D(X) = det[ψ_j(x_r)]` is the determinant
+of the tuple `X = (x_1, …, x_R)` and the local energy is that of the total
+Hamiltonian `H_tot = Σ_r H_r`:
 
 ```math
-E_{loc}(n) = H_{nn} + \\sum_m H_{nm} * \\frac{\\psi(m)}{\\psi(n)}.
+E_{loc}(X) = \\sum_r \\Big[ H_{x_r x_r} + \\sum_{m} H_{x_r m} \\frac{D(X_{r \\to m})}{D(X)} \\Big].
 ```
 
-It utilise `vmc_buf` for all necessary intermediate variables for allocation-free 
-calculations. The wave-function ratio is clamped to `Float32` precision for `exp()`.
+Its expectation value is `E_0 + … + E_{J-1}` (the trace of the matrix local
+energy). Without replicas (`R = 1`) this is the usual
+`E_loc(n) = H_nn + Σ_m H_nm ψ(m)/ψ(n)`.
+
+It utilise `vmc_buf` for all necessary intermediate variables for allocation-free
+calculations. The ratio is clamped to `Float32` precision for `exp()`.
 
 # Variables
 * `ansatz`: ansatz for wave-function, see [`NeuralAnsatz`](@ref).
 * `vmc_buf`: buffer for VMC calculations, see [`VMCBuffer`](@ref).
-* `n_logψ`: this represent vector of `log|ψ|` wave-function amplitudes.
-* `n_sign`: this represent vector/number of signs of `ψ` wave-function.
+* `n_logD`: (B,) `log|D|` of the current walkers.
+* `n_signD`: (B,) or number, sign of `D` of the current walkers.
+* `m_logD`: (total,) `log|D|` of the off-diagonals, in stream order.
+* `m_signD`: (total,) or number, sign of `D` of the off-diagonals.
 
 ## Note
 The local energies are clamped [`elocs_clamping!`](@ref) at the end to counter node-like 
 instabilities. Those can occur not only in nodes themselves but also in not pre-trained 
 neural network which can looks like a node. 
 """
-function calculate_local_energy!(ansatz, vmc_buf::VMCBuffer, n_logψ, n_sign, m_logψ, m_sign)
-    calculate_local_energy!(ansatz.ansatz_type, ansatz, vmc_buf, n_logψ, n_sign, m_logψ, m_sign)
-end
-function calculate_local_energy!(::AnsatzType, ansatz, vmc_buf::VMCBuffer,
-                                 n_logψ, n_sign, m_logψ, m_sign)
-    ham_diag = vmc_buf.ham_diag                     # (B,)
-    ham_offdiag = vmc_buf.ham_offdiag_buf.data      # (K, B)
-    offsets = vmc_buf.offsets                       # (B,) cumulative
-    E_locs = vmc_buf.E_locs                         # (B,)  
+function calculate_local_energy!(ansatz, vmc_buf::VMCBuffer, n_logD, n_signD, m_logD, m_signD)
+    R, B = ansatz.R, ansatz.B
+
+    ham_diag = vmc_buf.ham_diag                     # (R·B,)
+    ham_offdiag = vmc_buf.ham_offdiag_buf.data      # (K, R·B)
+    offsets = vmc_buf.offsets                       # (R·B,) cumulative
+    E_locs = vmc_buf.E_locs                         # (B,)
     median_cpu = vmc_buf.median_cpu                 # (B,) copy of E_locs
 
     backend = KernelAbstractions.get_backend(E_locs)
-    _local_energy_kernel!(backend)(E_locs, ham_diag, offsets, ham_offdiag, m_logψ, m_sign,
-                                   n_logψ, n_sign; ndrange = ansatz.model.batch)
+    _local_energy_kernel!(backend)(E_locs, ham_diag, offsets, ham_offdiag, m_logD, m_signD,
+                                   n_logD, n_signD, B, R; ndrange = B)
 
     elocs_clamping!(E_locs, median_cpu)
 end
 
-@kernel function _local_energy_kernel!(E_locs, ham_diag, offsets, ham_offdiag,
-                                m_logψ, m_sign::Number, n_logψ, n_sign::Number)
-    b = @index(Global)
+@kernel function _local_energy_kernel!(E_locs, @Const(ham_diag), @Const(offsets),
+                                       @Const(ham_offdiag), @Const(m_logD), m_signD,
+                                       @Const(n_logD), n_signD, B, R)
+    b = @index(Global, Linear)                      # walker
+    T = eltype(E_locs)
+    lo, hi = T(-40), T(40)
+
     @inbounds begin
-        start = _column_start(offsets, b)
-        stop  = Int(offsets[b])
-        total = 0f0
-        for i in (start + 1):stop
-            k = i - start                          # row of ham_offdiag in column b
-            total += ham_offdiag[k, b] * exp(clamp(m_logψ[i] - n_logψ[b], -40f0, 40f0)) * n_sign * m_sign
+        total = zero(T)
+        for r in 1:R
+            p = (r - 1) * B + b                     # replica r of walker b
+            total += ham_diag[p]                    # H_{x_r x_r}
+            start = _column_start(offsets, p)
+            for g in (start + 1):Int(offsets[p])
+                k = g - start                       # row of ham_offdiag in column p
+                s = _sgn(m_signD, g) * _sgn(n_signD, b)
+                s == zero(T) && continue            # singular move or walker: term is exactly 0
+                total += ham_offdiag[k, p] * exp(clamp(m_logD[g] - n_logD[b], lo, hi)) * s
+            end
         end
-        E_locs[b] = ham_diag[b] + total
-    end
-end
-@kernel function _local_energy_kernel!(E_locs, ham_diag, offsets, ham_offdiag,
-                                m_logψ, m_sign::AbstractArray, n_logψ, n_sign::AbstractArray)
-    b = @index(Global)
-    @inbounds begin
-        start = _column_start(offsets, b)
-        stop  = Int(offsets[b])
-        total = 0f0
-        for i in (start + 1):stop
-            k = i - start                          # row of ham_offdiag in column b
-            total += ham_offdiag[k, b] * exp(clamp(m_logψ[i] - n_logψ[b], -40f0, 40f0)) * n_sign[b] * m_sign[i]
-        end
-        E_locs[b] = ham_diag[b] + total
+        E_locs[b] = total
     end
 end
 
