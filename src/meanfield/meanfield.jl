@@ -82,6 +82,37 @@ function (mf::MeanField)(addrs::AbstractMatrix, offsets, result::AbstractArray)
     return result
 end
 
+# add the mean-field log-amplitude v of configuration c to all states
+@inline _add_mf!(result::AbstractVector, c, v) = (@inbounds result[c] += v; nothing)
+@inline function _add_mf!(result::AbstractMatrix, c, v)        # (J, N): same v for every state j
+    for j in axes(result, 1)
+        @inbounds result[j, c] += v
+    end
+    return nothing
+end
+"""
+    (mf::MeanField)(ρ, addrs_n, addrs_offdiag, offsets) -> ρ
+
+Multiply every off-diagonal amplitude ratio in `ρ` (stream order) in place by the
+mean-field ratio G(x'_g) / G(x_p), evaluated on the fly from the addresses:
+
+    ρ[g] *= exp(log G(x'_g) − log G(x_p)).
+
+Used by the replica sampler, where the mean field must stay outside Ψ (see
+[`offdiag_ratios!`](@ref)). Must run while `addrs_n` still holds the configurations
+the ratios belong to.
+"""
+function (mf::MeanField)(ρ::AbstractVector, addrs_n::AbstractVector, addrs::AbstractMatrix, offsets)
+    backend = KernelAbstractions.get_backend(ρ)
+    _mf_ratio_kernel!(backend)(ρ, addrs_n, addrs, offsets, mf.func, mf.params;
+                               ndrange = length(addrs_n))   # (P,)
+    return ρ
+end
+
+# mean-field factor G(x') / G(x) from the two log values, clamped like the ground-state ratio
+@inline _mf_factor(v_offdiag, v_x, ::Type{T}) where {T} = exp(clamp(v_offdiag - v_x, T(-40), T(40)))
+
+
 """
     _mf_addrs_kernel!(result, addrs, mf_func, params)
 
@@ -90,10 +121,10 @@ Kernel that adds the mean-field log-amplitude of each walker to `result`. Launch
 `mf_func(onr(addrs[b]), params, T)` and adds it to `result[b]`.
 """
 @kernel function _mf_addrs_kernel!(result, @Const(addrs), mf_func, params)
-    b = @index(Global, Linear)                     # walker b
+    b = @index(Global, Linear)                     # walker column b
     T = eltype(result)
     o = onr(@inbounds addrs[b])
-    @inbounds result[b] += mf_func(o, params, T)
+    _add_mf!(result, b, mf_func(o, params, T))
 end
 
 """
@@ -109,13 +140,33 @@ Unlike [`_prepare_input_stream_kernel!`](@ref), no binary search
 and writes into the final stream position.
 """
 @kernel function _mf_offdiag_kernel!(result, @Const(addrs), @Const(offsets), mf_func, params)
-    k, b  = @index(Global, NTuple)                 # slot k of walker b
+    k, b = @index(Global, NTuple)                 # slot k of parent b
     start = _column_start(offsets, b)
-    nb    = Int(@inbounds offsets[b]) - start      # valid off-diagonals of walker b
+    nb = Int(@inbounds offsets[b]) - start      # valid off-diagonals of parent b
     if k <= nb
         T = eltype(result)
         o = onr(@inbounds addrs[k, b])
-        @inbounds result[start + k] += mf_func(o, params, T)
+        _add_mf!(result, start + k, mf_func(o, params, T))
+    end
+end
+
+"""
+    _mf_ratio_kernel!(ρ, addrs_n, addrs, offsets, mf_func, params)
+
+Kernel that multiplies the ratios of each parent's off-diagonals by the mean-field
+ratio. Launched with `ndrange = length(addrs_n)`, one thread per parent `p`, which
+evaluates `log G(x_p)` once and then, for each valid off-diagonal `k`, multiplies
+`ρ[_column_start(offsets, p) + k]` by `_mf_factor(log G(addrs[k, p]), log G(x_p))`.
+"""
+@kernel function _mf_ratio_kernel!(ρ, @Const(addrs_n), @Const(addrs), @Const(offsets), mf_func, params)
+    p = @index(Global, Linear)                     # parent p
+    T = eltype(ρ)
+    start = _column_start(offsets, p)
+    nb = Int(@inbounds offsets[p]) - start         # valid off-diagonals of parent p
+    v_p = mf_func(onr(@inbounds addrs_n[p]), params, T)       # log G(x_p), once
+    for k in 1:nb
+        v_k = mf_func(onr(@inbounds addrs[k, p]), params, T)  # log G(x'_k)
+        @inbounds ρ[start + k] *= _mf_factor(v_k, v_p, T)
     end
 end
 

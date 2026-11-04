@@ -81,8 +81,9 @@ function vmc_energy(H, ansatz, addrs_n, vmc_buf, jacobian_buf;
 
 
     E_mean, variance = local_energy_stats!(vmc_buf, E_locs, weights, ansatz.B)
+    eigen_energies = diagonalize_energies!(ansatz)
 
-    return E_mean, variance, addrs_n, acceptance, weights, grads_n
+    return E_mean, variance, addrs_n, acceptance, weights, grads_n, eigen_energies
 end
 
 """

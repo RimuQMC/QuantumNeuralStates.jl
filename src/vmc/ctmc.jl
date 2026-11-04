@@ -44,26 +44,22 @@ function ctmc_sample!(vmc_buf, jacobian_buf, hamiltonian, addrs_n, ansatz)
     vals_offdiag = multi_compute_logψ!(ansatz, addrs_offdiag_buf, vals_offdiag_buf, offsets)
     vals_offdiag_valid = view(vals_offdiag, :, 1:total_offdiag)
     m_logψ, m_sign = log_psi!(ansatz, vals_offdiag_valid)
-    if ansatz.meanfield !== nothing
-        ansatz.meanfield(addrs_offdiag_buf.data, offsets, m_logψ)
-    end
 
     # --- STEP 3: NN on current configurations (LAST forward pass before backprop) ----
     vals_n = compute_logψ(ansatz, addrs_n)
     copyto!(ansatz.model.z_last, vals_n)        # keep raw outputs intact for backprop
     n_logψ, n_sign = log_psi!(ansatz, ansatz.model.z_last)
+
+    # --- STEP 4: walker inverse (replicas) and ratios of all off-diagonals ----------
+    build_Ψ_inv!(rep, n_logψ, n_sign)                                 # no-op without replicas
+    ρ = offdiag_ratios!(rep, vmc_buf.ratio_buf, n_logψ, n_sign, m_logψ, m_sign,
+                        offsets, total_offdiag)                        # (total,)
     if ansatz.meanfield !== nothing
-        ansatz.meanfield(addrs_n, n_logψ)
+        ansatz.meanfield(ρ, addrs_n, addrs_offdiag_buf.data, offsets)  # method 3, both cases
     end
 
-    # --- STEP 4: walker amplitudes (ψ without replicas, determinants with) -----------
-    n_logD, n_signD = walker_amplitudes!(rep, n_logψ, n_sign)                        # (B,)
-    m_logD, m_signD = walker_amplitudes!(rep, n_logψ, n_sign, m_logψ, m_sign,
-                                         offsets, total_offdiag)                     # (total,)
-
     # --- STEP 5: propose moves -------------------------------------------------------
-    ctmc_state_proposal!(ansatz, addrs_m, addrs_n, addrs_offdiag_buf.data, offsets,
-                     m_logD, E_locs)
+    ctmc_state_proposal!(ansatz, addrs_m, addrs_n, addrs_offdiag_buf.data, offsets, ρ, E_locs)
 
     Random.rand!(E_locs)
     accepted .= E_locs .< 0.75f0                          # (B,) one decision per walker
@@ -72,21 +68,23 @@ function ctmc_sample!(vmc_buf, jacobian_buf, hamiltonian, addrs_n, ansatz)
     if !vmc_buf.start
         grads_n = nothing
     else
-        calculate_local_energy!(ansatz, vmc_buf, n_logD, n_signD, m_logD, m_signD)  # E_locs (B,)
-        get_ctmc_weights!(ansatz, weights, m_logD, offsets, n_logD)                 # weights (B,)
+        calculate_local_energy!(ansatz, vmc_buf, ρ)                    # E_locs + E_L outliers → clipped
+        init_gradient_seed!(ansatz, jacobian_buf.δ_init)               # raw NN seed
+        apply_replica_seed!(ansatz, jacobian_buf.δ_init, n_logψ, n_sign,
+                            vmc_buf.clipped; κ_max = 10f0)             # × A, + ill-conditioned → clipped
+        get_ctmc_weights!(ansatz, weights, ρ, offsets)
+        mask_weights!(weights, vmc_buf.clipped)                        # one masking for everything
+        energy_matrix!(ansatz, vmc_buf, addrs_n, n_logψ, n_sign, m_logψ, m_sign, weights)
 
-        build_Ψ_inv!(rep, n_logψ, n_sign)       # need for replicas seed init
-        init_gradient_seed!(ansatz, jacobian_buf.δ_init)        # raw NN seed
-        apply_replica_seed!(ansatz, jacobian_buf.δ_init, n_logψ, n_sign)            # NES seeds
-        J_all = back_jacobian!(ansatz, jacobian_buf)                                # J_all (p, B*R)
-        grads_n = reduce_replicas!(rep, J_all)                                      # grads (p, B)
+        J_all = back_jacobian!(ansatz, jacobian_buf)                   # (p, R·B)
+        grads_n = reduce_replicas!(rep, J_all)                         # (p, B)
 
         neuron_statistics(ansatz; idx = vmc_buf.block_idx)
         jacobian_statistics(ansatz, J_all; idx = vmc_buf.block_idx)
     end
 
-    # --- STEP 7: move accepted walkers -----------------------------------------------
-    update_addresses!(ansatz, addrs_n, addrs_m, accepted)    # replace one replica per walker
+    # --- STEP 7: move accepted walkers (addrs_n is old until here) -------------------
+    update_addresses!(ansatz, addrs_n, addrs_m, accepted)
     acc = sum(accepted) / length(accepted)
 
     return addrs_n, E_locs, weights, grads_n, acc

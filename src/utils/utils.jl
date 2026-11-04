@@ -114,33 +114,43 @@ function sync_θ!(jac::JacobianBuffer, ansatz)
 end
 
 """
-    addrs_random(ham, addr, batch)
+    addrs_random(ham, addr, batch; active = 1:num_modes(addr), n_max = 10)
 
-Generates random input vector of addresses (in Rimu notation) for whole batch.
+`batch` random addresses with occupations between 0 and `n_max` per mode, only on the
+`active` modes (all others stay 0, e.g. truncated sites).
+
+* Hamiltonian with `mode_cutoff` (no fixed particle number): each active mode gets an
+  independent occupation from `0:min(n_max, mode_cutoff)`.
+* Otherwise (fixed particle number N = num_particles(addr)): the N particles are placed
+  one at a time on random active modes with fewer than `n_max` particles.
 """
-function addrs_random(ham, addr, batch; active = 1:num_modes(addr))
+function addrs_random(ham, addr, batch; active = 1:num_modes(addr), n_max::Int = 10)
     M = num_modes(addr)
-    fixed_N = !hasproperty(ham, :mode_cutoff)              # case 2: fixed particle number
-    N = fixed_N ? num_particles(addr) : ham.mode_cutoff     # case 1: per-mode cutoff
-
+    fixed_N = !hasproperty(ham, :mode_cutoff)
     tmp   = Vector{Int}(undef, M)
     addrs = Vector{typeof(addr)}(undef, batch)
 
+    if fixed_N
+        N = num_particles(addr)
+        N <= n_max * length(active) ||
+            throw(ArgumentError("cannot place $N particles on $(length(active)) modes with n_max = $n_max"))
+    else
+        n_top = min(n_max, ham.mode_cutoff)
+    end
+
     for i in 1:batch
-        fill!(tmp, 0)                                       # truncated modes stay 0
-        cap = 0
-        for (k, m) in enumerate(active)
-            if fixed_N
-                remaining_modes = length(active) - k
-                if remaining_modes == 0
-                    tmp[m] = N - cap                        # last mode gets whatever is left
-                else
-                    r = rand(0:(N - cap))
-                    tmp[m] = r
-                    cap += r
+        fill!(tmp, 0)                                # truncated modes stay 0
+        if fixed_N
+            for _ in 1:N                             # one particle at a time
+                m = rand(active)
+                while tmp[m] >= n_max                # mode full → pick another
+                    m = rand(active)
                 end
-            else
-                tmp[m] = rand(0:N)                          # independent, 0 … mode_cutoff
+                tmp[m] += 1
+            end
+        else
+            for m in active
+                tmp[m] = rand(0:n_top)               # independent, 0 … n_max
             end
         end
         addrs[i] = typeof(addr)(tmp)
@@ -192,6 +202,7 @@ function final_elocs_statistics!(vmc_sampler, vmc_buf, jac_buf, H, addrs, ansatz
                                  n_iter = 100, n_skip = 5, burnin = 50)
     ansatz.neuron_statistics = false
     ansatz.jacobian_statistics = false
+    J = ansatz.R
 
     # re-equilibrate after the last parameter update
     vmc_buf.start = false
@@ -199,7 +210,8 @@ function final_elocs_statistics!(vmc_sampler, vmc_buf, jac_buf, H, addrs, ansatz
         addrs, = vmc_sample!(vmc_sampler, vmc_buf, jac_buf, H, addrs, ansatz)
     end
 
-    E_t = Vector{Float64}(undef, n_iter)        # time series of weighted batch means
+    E_t  = Vector{Float64}(undef, n_iter)                         # total energy per measurement
+    E_jt = J > 1 ? Matrix{Float64}(undef, J, n_iter) : nothing    # per-state energies
 
     for t in 1:n_iter
         # decorrelating steps (no E_loc)
@@ -214,13 +226,26 @@ function final_elocs_statistics!(vmc_sampler, vmc_buf, jac_buf, H, addrs, ansatz
 
         e = Float64.(Array(E_locs))
         w = Float64.(Array(weights))
-        E_t[t] = sum(w .* e)    # weights already normalized
+        E_t[t] = sum(w .* e)                                       # weights already normalized
+
+        if J > 1
+            E_jt[:, t] .= diagonalize_energies!(ansatz)            # E_0, E_1, … of this measurement
+        end
     end
 
     res = Rimu.blocking_analysis(E_t)
     println("\nFinal VMC estimate: $n_iter measurements × $(ansatz.B) walkers, every $n_skip steps")
     println(res)
-    return res
+
+    J == 1 && return res
+
+    res_states = [Rimu.blocking_analysis(E_jt[j, :]) for j in 1:J]
+    println("\nIndividual states:")
+    for j in 1:J
+        println("  E_$(j - 1): ", res_states[j])
+    end
+
+    return res, res_states
 end
 
 """ 

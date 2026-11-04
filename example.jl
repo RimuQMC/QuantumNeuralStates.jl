@@ -59,7 +59,8 @@ H    = FroehlichPolaron{Float32}(addr; D = 2, alpha = 3, l = 5, mode_cutoff=N)
 # -------------------------------------------------------------------
 # NN Model
 # -------------------------------------------------------------------
-batch  = 1024
+replic = 2
+batch  = 1024*replic
 act = relu
 pad = Zeros()
 input = OccupationEncoding((5,5), H; device=device)
@@ -69,18 +70,18 @@ model = Chain(input,
               Dense(100=>100, tanh; batch=batch, device=device, layer_norm=true), 
               # Dense(50=>50, tanh; batch=batch, device=device, layer_norm=true), 
               Dense(100=>100, tanh; batch=batch, device=device, layer_norm=true), 
-              Dense(100=>4, (identity, tanh, identity, tanh); batch=batch, device=device, init_scale=0.001);
+              Dense(100=>4, (identity, tanh, identity, tanh); batch=batch, device=device, init_scale=1);
               # Dense(500=>1, identity; batch=batch, device=device); 
               # Conv((3,3), nchannels(input)=>32, act; batch=batch, device=device, pad=pad),
               # # Conv((3,3), 32=>32, act; batch=batch, device=device, pad=pad),
               # Conv((3,3), 32=>32, act; batch=batch, device=device, pad=pad),
-              # Conv((3,3), 32=>4, identity; batch=batch, device=device, pad=pad),
+              # Conv((3,3), 32=>1, identity; batch=batch, device=device, pad=pad),
               # Pool(:sum; device=device),
-              # Dense(4=>4, (identity, tanh, identity, tanh); batch=batch, device=device, init_scale=0.001);
+              # Dense(1=>1, identity; batch=batch, device=device, init_scale=0.1);
               batch=batch, device=device)
 
 ansatz = NeuralAnsatz(LogPsiSignTanh(), H, model; 
-                      input_scale_func=identity, mean_field=false, replicas=2)#, jacobian_statistics=true, neuron_statistics=true)#; multiforward_buffer=batch*500) # NN ansatz for wave-functiwn
+                      input_scale_func=identity, mean_field=true, replicas=replic)#, jacobian_statistics=true, neuron_statistics=true)#; multiforward_buffer=batch*500) # NN ansatz for wave-functiwn
 
 # -------------------------------------------------------------------
 # ALL TRAINING VARIABLES
@@ -91,7 +92,9 @@ phases = [
         optimiser  = :minSR,
         vmc_sampler= :ctmc,
         stop       = StopBuffer(var_thr=0.001),
-        η          = 0.01f0,
+        η          = 0.001f0,
+        λ          = 0.001f0,
+        d_loose    = 1f-2,
         skip       = [(1, 20), (2, 20), (10, 20)],  # (epoch, B) → burnin B
         # skip       = [(1, 20)],  # (epoch, B) → burnin B
         # truncation = 3*3,
@@ -131,9 +134,9 @@ phases = [
 ]
 
 # filename where learned weights (and inputs) will be stored AND if I want to load saved weights (and inputs)
-SAVEFILE = "./weights/test_replicas2_2.txt"
+SAVEFILE = "./weights/test_replicas2mf_2.txt"
 SAVE_WEIGHTS = true
-LOADFILE = "./weights/test_replicas2_1.txt"
+LOADFILE = "./weights/test_replicas2mf_1.txt"
 LOAD_WEIGHTS = true
 MARKOVFILE = "MarkovChain.txt" # saving Markov Chain
 SAVE_MARKOV = false
