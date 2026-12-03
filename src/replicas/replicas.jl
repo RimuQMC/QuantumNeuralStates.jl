@@ -62,10 +62,12 @@ elimination with partial pivoting. A zero pivot marks the walker as singular
 """
 build_Ψ_inv!(::Nothing, n_logψ, n_sign) = nothing
 
-function build_Ψ_inv!(rep::Replicas, n_logψ, n_sign)
+function build_Ψ_inv!(rep::Replicas, n_logψ, n_sign; rtol = 1f-5)
     build_Ψ!(rep.Ψn, n_logψ, n_sign, rep.B)
     backend = KernelAbstractions.get_backend(rep.Ψn)
-    _kernel_inv_batched!(backend)(rep.Ψn_inv, rep.singular, rep.Ψn; ndrange = rep.B)
+    T = eltype(rep.Ψn)
+    _kernel_inv_batched!(backend)(rep.Ψn_inv, rep.singular, rep.Ψn, T(log(rtol)); 
+                                  ndrange = rep.B)
     return rep.Ψn_inv
 end
 

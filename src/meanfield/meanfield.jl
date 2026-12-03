@@ -49,8 +49,8 @@ function MeanField(H; backend = KernelAbstractions.CPU(), eltype = Float32)
 end
 
 """
-    (mf)(addrs, result)            # addrs::AbstractVector, size (B,)
-    (mf)(addrs, offsets, result)   # addrs::AbstractMatrix, size (K, B), ragged columns
+    (mf::MeanField)(addrs, result)            # addrs::AbstractVector, size (B,)
+    (mf::MeanField)(addrs, offsets, result)   # addrs::AbstractMatrix, size (K, B), ragged columns
 
 Add the mean-field log-amplitude of each configuration to `result` in place.
 
@@ -112,6 +112,9 @@ end
 # mean-field factor G(x') / G(x) from the two log values, clamped like the ground-state ratio
 @inline _mf_factor(v_offdiag, v_x, ::Type{T}) where {T} = exp(clamp(v_offdiag - v_x, T(-40), T(40)))
 
+# log G(x) for one address; 0 without meanfield
+@inline _mf_log(::Nothing, ::Nothing, addr, ::Type{T}) where {T} = zero(T)
+@inline _mf_log(mf_func, params, addr, ::Type{T}) where {T} = mf_func(onr(addr), params, T)
 
 """
     _mf_addrs_kernel!(result, addrs, mf_func, params)

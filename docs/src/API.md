@@ -23,8 +23,8 @@ _pool_uniform!
 _pool_extremum!
 _pool_backward!
 
-chain_signature
 encoding_signature
+chain_signature
 nn_signature
 _signature
 _write_architecture
@@ -47,6 +47,7 @@ _mem_array
 _set_params!
 _get_params!
 addrs_random
+coupled_modes
 safe_denom
 select_device
 RunningMean
@@ -74,6 +75,15 @@ _src
 _tap_inv
 _check_input
 _input_shape
+conv_tiled!
+_conv_tiled_kernel!
+SMEM_BUDGET
+_default_smem_budget
+_zero_acc
+_acc_fma
+_acc_store!
+_src_tuple
+_site_linear
 _pool_forward_kernel!
 LayerNorm_multiforward
 

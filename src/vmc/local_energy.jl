@@ -1,11 +1,8 @@
 # using KernelAbstractions
 # using Statistics
 
-@inline _sgn(s::Number, i) = s
-@inline _sgn(s::AbstractArray, i) = s[i]
-
 """
-    calculate_local_energy!(ansatz, vmc_buf, ρ)
+    calculate_local_energy!(ansatz, vmc_buf, ρ; eclamp=true)
 
 This function calculates local energies in VMC from the amplitude ratios `ρ` of all
 off-diagonals (see [`offdiag_ratios!`](@ref)). Without replicas the amplitude is the
@@ -27,17 +24,26 @@ energy matrix). Without replicas (`R = 1`) this is the usual
 It utilise `vmc_buf` for all necessary intermediate variables for allocation-free
 calculations.
 
-# Variables
-* `ansatz`: ansatz for wave-function, see [`NeuralAnsatz`](@ref).
+All intermediate quantities live in `vmc_buf`, so the calculation is allocation-free.
+
+# Arguments
+* `ansatz`: wave-function ansatz, see [`NeuralAnsatz`](@ref).
 * `vmc_buf`: buffer for VMC calculations, see [`VMCBuffer`](@ref).
 * `ρ`: (total,) amplitude ratios of the off-diagonals, in stream order.
 
+# Keyword Arguments
+* `eclamp::Bool=true`: clip outlying local energies with
+  [`elocs_clamping!`](@ref) after they are computed.
+
+# Returns
+`nothing`; the result is written to `vmc_buf.E_locs`.
+
 ## Note
-The local energies are clamped [`elocs_clamping!`](@ref) at the end to counter node-like 
-instabilities. Those can occur not only in nodes themselves but also in not pre-trained 
-neural network which can looks like a node. 
+Clipping counters node-like instabilities, where ``\\psi(n) \\approx 0`` makes
+the ratio blow up. These occur not only at true nodes of the wave function but also
+with a not-yet-trained neural network, whose output can resemble a node.
 """
-function calculate_local_energy!(ansatz, vmc_buf::VMCBuffer, ρ)
+function calculate_local_energy!(ansatz, vmc_buf::VMCBuffer, ρ; eclamp::Bool=true)
     R, B = ansatz.R, ansatz.B
 
     ham_diag = vmc_buf.ham_diag                     # (R·B,)
@@ -50,7 +56,8 @@ function calculate_local_energy!(ansatz, vmc_buf::VMCBuffer, ρ)
     _local_energy_kernel!(backend)(E_locs, ham_diag, offsets, ham_offdiag, ρ, B, R;
                                    ndrange = B)
 
-    elocs_clamping!(E_locs, median_cpu, vmc_buf.clipped)
+    eclamp && elocs_clamping!(E_locs, median_cpu, vmc_buf.clipped)
+    return nothing
 end
 
 @kernel function _local_energy_kernel!(E_locs, @Const(ham_diag), @Const(offsets),
@@ -71,6 +78,7 @@ end
         end
         E_locs[b] = total
     end
+    return nothing
 end
 
 """
@@ -98,31 +106,77 @@ faster than the GPU for arrays of this size. The mask is built on the device fro
 unclamped values, since `median_cpu` is reordered.
 """
 function elocs_clamping!(E_locs, median_cpu, mask; q::Float32 = 0.99f0, n_q::Float32 = 10f0)
+    # P11 (1): non-finite local energies are ALWAYS masked, whatever happens below
+    mask .= .!isfinite.(E_locs)
+
+    # P11 (2): median / quantile over the finite values only.
+    # Copy to the host, then move the finite values to the front of the buffer.
     copyto!(median_cpu, E_locs)
-    med = median!(median_cpu)
-    median_cpu .= abs.(median_cpu .- med)       # reuse buffer: |E − med| - distance from median
-    dq = Float32(quantile!(median_cpu, q))      # 99th percentile, in place
-    if !(isfinite(dq) && dq > 0f0)
-        @warn "elocs_clamping!: q-quantile spread = $dq degenerate/non-finite — skipping clipping"
-        fill!(mask, false)
-        return E_locs
+    n_finite = 0
+    for i in eachindex(median_cpu)
+        v = median_cpu[i]
+        if isfinite(v)
+            n_finite += 1
+            median_cpu[n_finite] = v
+        end
     end
-    width = n_q * dq
-    mask .= abs.(E_locs .- med) .> width        # outlier mask from the unclamped values
-    n_clipped = count(>(width), median_cpu)     # same count, on the host copy
-    if n_clipped > 0
+    if n_finite == 0
+        @warn "elocs_clamping!: all local energies are non-finite"
+        return E_locs                         # all masked → get_ctmc_weights! stops the run
+    end
+    finite_vals = view(median_cpu, 1:n_finite)
+
+    med = median!(finite_vals)
+    finite_vals .= abs.(finite_vals .- med)   # distances from the median
+    dq = Float32(quantile!(finite_vals, q))
+
+    if isfinite(dq) && dq > 0f0
+        width = n_q * dq
+        mask .= mask .| (abs.(E_locs .- med) .> width)    # outliers, from the unclamped values
         E_locs .= clamp.(E_locs, med - width, med + width)
+    else
+        @warn "elocs_clamping!: q-quantile spread = $dq degenerate — skipping clipping " *
+              "(non-finite values are still masked)"
     end
-    if n_clipped > 5                            # only warn if unusually many
-        @warn "elocs_clamping!: removed $n_clipped / $(length(median_cpu)) samples (weight 0) " *
-              "beyond ±$(width) (= $(n_q) × q$(q) spread)"
-    end
+
+    # P11 (3): a masked NaN must not stay NaN: weight 0 times NaN is still NaN
+    E_locs .= ifelse.(isfinite.(E_locs), E_locs, med)
+
+    # n_clipped = Int(sum(mask))
+    # if n_clipped > 5
+    #     @warn "elocs_clamping!: removed $n_clipped / $(length(E_locs)) samples (weight 0)"
+    # end
     return E_locs
 end
-
-# log G(x) for one address; 0 without meanfield
-@inline _mf_log(::Nothing, ::Nothing, addr, ::Type{T}) where {T} = zero(T)
-@inline _mf_log(mf_func, params, addr, ::Type{T}) where {T} = mf_func(onr(addr), params, T)
+# function elocs_clamping!(E_locs, median_cpu, mask; q::Float32 = 0.99f0, n_q::Float32 = 10f0)
+#     # P11 (1): non-finite local energies are ALWAYS masked, whatever happens below
+#     mask .= .!isfinite.(E_locs)
+#
+#     copyto!(median_cpu, E_locs)
+#     med = median!(median_cpu)
+#     if !isfinite(med)
+#         @warn "elocs_clamping!: median = $med non-finite — skipping clipping"
+#         return E_locs
+#     end
+#     median_cpu .= abs.(median_cpu .- med)       # reuse buffer: |E − med| - distance from median
+#     dq = Float32(quantile!(median_cpu, q))      # 99th percentile, in place
+#     if !(isfinite(dq) && dq > 0f0)
+#         @warn "elocs_clamping!: q-quantile spread = $dq degenerate/non-finite — skipping clipping"
+#         fill!(mask, false)
+#         return E_locs
+#     end
+#     width = n_q * dq
+#     mask .= abs.(E_locs .- med) .> width        # outlier mask from the unclamped values
+#     n_clipped = count(>(width), median_cpu)     # same count, on the host copy
+#     if n_clipped > 0
+#         E_locs .= clamp.(E_locs, med - width, med + width)
+#     end
+#     if n_clipped > 5                            # only warn if unusually many
+#         @warn "elocs_clamping!: removed $n_clipped / $(length(median_cpu)) samples (weight 0) " *
+#               "beyond ±$(width) (= $(n_q) × q$(q) spread)"
+#     end
+#     return E_locs
+# end
 
 """
     energy_matrix!(ansatz, vmc_buf, n_logψ, n_sign, m_logψ, m_sign, weights) -> E_mat
@@ -205,9 +259,22 @@ diagonalize_energies!(ansatz) = diagonalize_energies!(ansatz.replicas)
 
 diagonalize_energies!(::Nothing) = nothing
 
-function diagonalize_energies!(rep::Replicas)
+function diagonalize_energies!(rep::Replicas; imag_tol=1e-4)
     F = eigen!(Array(rep.E_mat))                            # J×J on the host (small allocation)
-    perm = sortperm(real.(F.values))
+    vals = F.values
+
+    # P14: real non-symmetric Ē can give a complex pair for close/degenerate eigenvalues;
+    # the real parts of those eigenvectors are then not eigenvectors → U unreliable
+    if eltype(vals) <: Complex
+        im_max = maximum(v -> abs(imag(v)), vals)
+        scale  = max(one(im_max), maximum(v -> abs(real(v)), vals))
+        if im_max > imag_tol * scale
+            @warn "diagonalize_energies!: complex eigenvalues (max |Im| = $im_max); " *
+                  "energies ≈ real parts, but U is unreliable (near-degenerate states / noise)"
+        end
+    end
+
+    perm = sortperm(real.(vals))
     copyto!(rep.U, real.(F.vectors[:, perm]))               # sorted eigenvectors → device
     return real.(F.values[perm])
 end

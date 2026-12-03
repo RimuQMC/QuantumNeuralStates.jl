@@ -18,7 +18,7 @@
 end
 
 # Gauss–Jordan with partial pivoting; overwrites A, writes A_inv[r, j, n] and singular[n]
-@kernel function _kernel_inv_batched!(A_inv, singular, A)
+@kernel function _kernel_inv_batched!(A_inv, singular, A, log_rtol)
     n = @index(Global)
     J = size(A, 1)
     T = eltype(A)
@@ -27,19 +27,36 @@ end
         A_inv[i, jj, n] = i == jj ? one(T) : zero(T)
     end
 
+    # edit A: log of the column scales, Σ_k log max_i |A[i,k]|  (before A is overwritten)
+    log_scale = zero(T)
+    for k in 1:J
+        cmax = zero(T)
+        for i in 1:J
+            cmax = max(cmax, abs(A[i, k, n]))
+        end
+        log_scale += log(cmax)
+    end
+    log_det = zero(T)
+
     ok = true
     for k in 1:J
-        p = k; amax = abs(A[k, k, n])                 # pivot search in column k
+        p = k
+        amax = abs(A[k, k, n])                 # pivot search in column k
         for i in (k + 1):J
             v = abs(A[i, k, n])
             if v > amax
                 amax = v; p = i
             end
         end
-        if amax == zero(T)                            # zero pivot: no inverse
+        if !(amax > zero(T))
             ok = false
             break
         end
+        log_det += log(amax)
+        # if amax == zero(T)                            # zero pivot: no inverse
+        #     ok = false
+        #     break
+        # end
         if p != k                                     # row swap in both halves
             for jj in k:J
                 tmp = A[k, jj, n]; A[k, jj, n] = A[p, jj, n]; A[p, jj, n] = tmp
@@ -68,6 +85,16 @@ end
         end
     end
 
+    # edit C: near-singular = |det| tiny relative to the column scales (scale-free)
+    if ok && !(log_det - log_scale > log_rtol)
+        ok = false
+    end
+    # P4 edit 2: a finished inverse with Inf/NaN entries counts as singular too
+    if ok
+        for i in 1:J, jj in 1:J
+            isfinite(A_inv[i, jj, n]) || (ok = false)
+        end
+    end
     if !ok                                            # singular: zero inverse, safe for consumers
         for i in 1:J, jj in 1:J
             A_inv[i, jj, n] = zero(T)

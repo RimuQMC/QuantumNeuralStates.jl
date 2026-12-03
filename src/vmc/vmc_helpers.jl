@@ -8,6 +8,10 @@
 # Metropolis Monte Carlo sampler (works for both single/batch inputs)
 # inspiration: https://arxiv.org/pdf/2402.11014
 # ---------------------------------------------------------------------------
+
+@inline _sgn(s::Number, i) = s
+@inline _sgn(s::AbstractArray, i) = s[i]
+
 """
     VMCBuffer(ansatz, addr; K_init = nothing)
 
@@ -208,23 +212,21 @@ end
     b = @index(Global, Linear)
     T = eltype(ρ)
 
-    # 0) unchosen replicas stay as old address
     for r in 1:R
         p = (r - 1) * B + b
         addrs_m[p] = addrs_n[p]
     end
 
-    # 1) total rate Γ_b = Σ |ρ_g| over the R segments of walker b
     tot = zero(T)
     for r in 1:R
         p = (r - 1) * B + b
-        for g in (_column_start(offsets, p) + 1):Int(offsets[p])
-            tot += abs(ρ[g])
+        start = _column_start(offsets, p)                                          # P1
+        for g in (start + 1):Int(offsets[p])
+            tot += _move_rate(ρ, g, g - start, p, b, r, addrs_n, addrs_m_all, B, R)   # P1
         end
     end
 
-    if tot > zero(T)                           # at least one possible move (false for NaN)
-        # 2) inverse CDF across the R segments
+    if tot > zero(T)
         target = rand_vals[b] * tot
         cumul  = zero(T)
         found  = false
@@ -234,21 +236,68 @@ end
             p = (r - 1) * B + b
             start = _column_start(offsets, p)
             for g in (start + 1):Int(offsets[p])
-                w = abs(ρ[g])
-                w > zero(T) || continue        # skip zero-rate moves (collisions)
+                w = _move_rate(ρ, g, g - start, p, b, r, addrs_n, addrs_m_all, B, R)  # P1
+                w > zero(T) || continue
                 p_sel = p
-                k_sel = g - start              # last positive = rounding fallback
+                k_sel = g - start
                 cumul += w
                 if cumul >= target
                     found = true
-                    break                      # exits g-loop
+                    break
                 end
             end
-            found && break                     # exits r-loop
+            found && break
         end
-        addrs_m[p_sel] = addrs_m_all[k_sel, p_sel]   # replace only the chosen replica
+        addrs_m[p_sel] = addrs_m_all[k_sel, p_sel]
     end
 end
+
+# @kernel function _ctmc_proposal_kernel!(addrs_m, @Const(addrs_n), @Const(addrs_m_all),
+#                                         @Const(offsets), @Const(ρ), @Const(rand_vals), B, R)
+#     b = @index(Global, Linear)
+#     T = eltype(ρ)
+#
+#     # 0) unchosen replicas stay as old address
+#     for r in 1:R
+#         p = (r - 1) * B + b
+#         addrs_m[p] = addrs_n[p]
+#     end
+#
+#     # 1) total rate Γ_b = Σ |ρ_g| over the R segments of walker b
+#     tot = zero(T)
+#     for r in 1:R
+#         p = (r - 1) * B + b
+#         for g in (_column_start(offsets, p) + 1):Int(offsets[p])
+#             tot += abs(ρ[g])
+#         end
+#     end
+#
+#     if tot > zero(T)                           # at least one possible move (false for NaN)
+#         # 2) inverse CDF across the R segments
+#         target = rand_vals[b] * tot
+#         cumul  = zero(T)
+#         found  = false
+#         p_sel  = 0
+#         k_sel  = 0
+#         for r in 1:R
+#             p = (r - 1) * B + b
+#             start = _column_start(offsets, p)
+#             for g in (start + 1):Int(offsets[p])
+#                 w = abs(ρ[g])
+#                 w > zero(T) || continue        # skip zero-rate moves (collisions)
+#                 p_sel = p
+#                 k_sel = g - start              # last positive = rounding fallback
+#                 cumul += w
+#                 if cumul >= target
+#                     found = true
+#                     break                      # exits g-loop
+#                 end
+#             end
+#             found && break                     # exits r-loop
+#         end
+#         addrs_m[p_sel] = addrs_m_all[k_sel, p_sel]   # replace only the chosen replica
+#     end
+# end
 
 """
     metropolis_state_proposal!(addrs_m, addrs_m_all, offsets, rand_vals)
@@ -341,31 +390,77 @@ summed over all R replica segments of walker b, normalized to `Σ_b w_b = 1`.
 ## Note
 Γ_b = 0 (no possible move, or a singular walker) or NaN raises an error.
 """
-function get_ctmc_weights!(ansatz, weights, ρ, offsets)
+# function get_ctmc_weights!(ansatz, weights, ρ, offsets, addrs)
+#     R, B = ansatz.R, ansatz.B
+#     backend = KernelAbstractions.get_backend(weights)
+#     _ctmc_rates_kernel!(backend)(weights, ρ, offsets, B, R; ndrange = B)
+
+function get_ctmc_weights!(ansatz, weights, ρ, offsets, addrs, addrs_m_all, mask)   # P1: + addrs_m_all
     R, B = ansatz.R, ansatz.B
     backend = KernelAbstractions.get_backend(weights)
-    _ctmc_rates_kernel!(backend)(weights, ρ, offsets, B, R; ndrange = B)
+    _ctmc_rates_kernel!(backend)(weights, mask, ρ, offsets, addrs, addrs_m_all, B, R; ndrange = B)  # P1
 
-    Γmin = minimum(weights)
-    (isfinite(Γmin) && Γmin > 0) ||
-        error("CTMC: a walker has Γ_tot = 0 (no possible move, or singular Ψ) or NaN rates; " *
-              "check truncation mask / initial replicas")
-    weights .= inv.(weights)                   # ∝ 1/Γ_b
-    weights ./= sum(weights)
+    # Γmin = minimum(weights)
+    # (isfinite(Γmin) && Γmin > 0) ||
+    #     error("CTMC: a walker has Γ_tot = 0 (no possible move, or singular Ψ) or NaN rates; " *
+    #           "check truncation mask / initial replicas")
+    weights .= inv.(weights)          # dead walkers become Inf / NaN here ...
+    mask_weights!(weights, mask)      # ... and are set to 0 here, then normalized
+
+    if !isfinite(sum(weights))        # every walker masked: nothing to normalize
+        error("CTMC: no usable walker (all masked or dead)")
+    end
+
     return weights
 end
 
-@kernel function _ctmc_rates_kernel!(Γ, @Const(ρ), @Const(offsets), B, R)
+# @kernel function _ctmc_rates_kernel!(Γ, @Const(ρ), @Const(offsets), B, R)
+#     b = @index(Global, Linear)
+#     T = eltype(ρ)
+#     tot = zero(T)
+#     for r in 1:R
+#         p = (r - 1) * B + b
+#         for g in (_column_start(offsets, p) + 1):Int(offsets[p])
+#             tot += abs(ρ[g])
+#         end
+#     end
+#     Γ[b] = tot
+# end
+
+@kernel function _ctmc_rates_kernel!(Γ, mask, @Const(ρ), @Const(offsets),
+                                     @Const(addrs_n), @Const(addrs_m_all), B, R)   # P1: + addresses
     b = @index(Global, Linear)
-    T = eltype(ρ)
+    T = eltype(Γ)
     tot = zero(T)
     for r in 1:R
         p = (r - 1) * B + b
-        for g in (_column_start(offsets, p) + 1):Int(offsets[p])
-            tot += abs(ρ[g])
+        start = _column_start(offsets, p)                                         # P1: needed for k
+        for g in (start + 1):Int(offsets[p])
+            tot += _move_rate(ρ, g, g - start, p, b, r, addrs_n, addrs_m_all, B, R)  # P1
         end
     end
     Γ[b] = tot
+
+    # P8: a walker with no usable move (Γ = 0, NaN or Inf) is dead → mask it
+    healthy = isfinite(tot) && (tot > zero(T))
+    if !healthy
+        mask[b] = true
+    end
+end
+
+# P1: rate of move g (row k of parent p = replica r of walker b).
+# A move whose target equals the current address of another replica of the same walker
+# gets rate 0: the exact value is |D(X')/D(X)| = 0, Float32 only gives ~ε·κ.
+# For R = 1 (ground state) the loop is empty, so this is just abs(ρ[g]).
+@inline function _move_rate(ρ, g, k, p, b, r, addrs_n, addrs_m_all, B, R)
+    w = abs(ρ[g])
+    isfinite(w) || return zero(w)          # NaN/Inf never enters Γ or the CDF
+    a = addrs_m_all[k, p]
+    for r2 in 1:R
+        r2 == r && continue
+        a == addrs_n[(r2 - 1) * B + b] && return zero(w)
+    end
+    return w
 end
 
 """

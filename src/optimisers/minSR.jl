@@ -177,7 +177,7 @@ function compute_minSR_cg!(E_mean, variance, jacobian_buf, vmc_buf, minSR_buf,
     J .*= reshape(weights, 1, :)        # J̄[:, b] = √w_b (O_b − Ō)
     cn = sqrt.(vec(sum(abs2, J; dims = 1)))         # ‖Ō_b‖ per walker (device)
     c  = Array(cn)
-    println("col norm: median = $(median(c)),  99% = $(quantile(c, 0.99)),  max = $(maximum(c))")
+    # println("col norm: median = $(median(c)),  99% = $(quantile(c, 0.99)),  max = $(maximum(c))")
 
     # --- rescale: mean eigenvalue of J̄ᵀJ̄ → 1 -----------------------------------
     s = dot(J, J) / N                   # tr(J̄ᵀJ̄)/N
@@ -332,11 +332,11 @@ function minSR(jacobian_buf, vmc_buf, minSR_buf, H, ansatz, addrs_n;
     η_eff = η * min(scale_fs, scale_eu, scale_rel)
 
     # --- diagnostics ----------------------------------------------------------
-    s_val = sq^2
-    scales = (scale_fs, scale_eu, scale_rel)
-    limiter = minimum(scales) == 1f0 ? "-" : ("FS", "EU", "REL")[argmin(scales)]
-    @printf("minSR |   η_eff=%.2e  (FS=%.3e, EU=%.3e, REL=%.3e)  s=%.3e  d=%.2e  d_taken=%.2e  lim=%s\n",
-            η_eff, scale_fs, scale_eu, scale_rel, s_val, d, η_eff * v, limiter)
+    # s_val = sq^2
+    # scales = (scale_fs, scale_eu, scale_rel)
+    # limiter = minimum(scales) == 1f0 ? "-" : ("FS", "EU", "REL")[argmin(scales)]
+    # @printf("minSR |   η_eff=%.2e  (FS=%.3e, EU=%.3e, REL=%.3e)  s=%.3e  d=%.2e  d_taken=%.2e  lim=%s\n",
+    #         η_eff, scale_fs, scale_eu, scale_rel, s_val, d, η_eff * v, limiter)
 
     θ = jacobian_buf.θ
     @. θ = θ - η_eff * Δθ
