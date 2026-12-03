@@ -158,15 +158,16 @@ and all CG quantities are `O(1)`. The solution is mapped back as `Δθ = (‖b�
 * `ok`: `false` if `s`, `‖b‖` or the CG solve is invalid; the [`minSR`](@ref) must skip the step.
 """
 function compute_minSR_cg!(E_mean, variance, jacobian_buf, vmc_buf, minSR_buf,
-                           ansatz, mode, λ::Float32, weights)
+                           ansatz, mode, λ::Float32, weights, J)
 
-    J      = jacobian_buf.J             # (p, N)
-    O_mean = minSR_buf.O_mean           # (p,)
-    Δθ     = minSR_buf.Δθ               # (p,) — also CG scratch `tmp`
-    p_cg   = minSR_buf.p_cg             # (N,)
-    Ap     = minSR_buf.Ap               # (N,)
-    E_locs = vmc_buf.E_locs             # (N,) e_locs vector
-    g      = vmc_buf.ham_diag           # (N,) loss vector b
+    N = ansatz.B
+    # J                             # (p, N)
+    O_mean = minSR_buf.O_mean       # (p,)
+    Δθ = minSR_buf.Δθ               # (p,) — also CG scratch `tmp`
+    p_cg = minSR_buf.p_cg           # (N,)
+    Ap = minSR_buf.Ap               # (N,)
+    E_locs = vmc_buf.E_locs         # (N,) e_locs vector
+    g = view(vmc_buf.ham_diag, 1:N) # (N,) loss vector b
 
     # --- centre & weight -------------------------------------------------------
     mul!(O_mean, J, weights)            # Ō = Σ_b w_b J[:, b]
@@ -174,9 +175,11 @@ function compute_minSR_cg!(E_mean, variance, jacobian_buf, vmc_buf, minSR_buf,
     apply_loss!(g, E_locs, weights, E_mean, variance, mode)   # b = √w (E_loc − Ē)
     J .-= O_mean
     J .*= reshape(weights, 1, :)        # J̄[:, b] = √w_b (O_b − Ō)
+    cn = sqrt.(vec(sum(abs2, J; dims = 1)))         # ‖Ō_b‖ per walker (device)
+    c  = Array(cn)
+    # println("col norm: median = $(median(c)),  99% = $(quantile(c, 0.99)),  max = $(maximum(c))")
 
     # --- rescale: mean eigenvalue of J̄ᵀJ̄ → 1 -----------------------------------
-    N = size(J, 2)
     s = dot(J, J) / N                   # tr(J̄ᵀJ̄)/N
     if !(isfinite(s) && s > 0f0)
         @warn "compute_minSR_cg!: Jacobian scale s = tr(J̄ᵀJ̄)/N = $s invalid — skipping update"
@@ -267,7 +270,7 @@ function minSR(jacobian_buf, vmc_buf, minSR_buf, H, ansatz, addrs_n;
                vmc = :metropolis, burnin = 100, mode = :energy,
                λ::Float32 = 1f-3, η::Float32 = 1f-3, max_norm::Float32 = 1f3)
 
-    E_mean, variance, last_addr, acceptance, weights =
+    E_mean, variance, last_addr, acceptance, weights, J, eig_energies =
         vmc_energy(H, ansatz, addrs_n, vmc_buf, jacobian_buf;
                    vmc_sampler=vmc, burnin=burnin, mode=mode)
 
@@ -278,7 +281,7 @@ function minSR(jacobian_buf, vmc_buf, minSR_buf, H, ansatz, addrs_n;
     # --- natural-gradient direction -------------------------------------------
     # after this call: jacobian_buf.J holds J' = J̄/√s,  sq = √s
     Δθ, sq, ok = compute_minSR_cg!(E_mean, variance, jacobian_buf, vmc_buf, minSR_buf,
-                                   ansatz, mode, λ, weights)
+                                   ansatz, mode, λ, weights, J)
     if !ok
         @warn "minSR: computation of update failed — skipping update"
         return E_mean, variance, last_addr, acceptance, 0f0
@@ -295,10 +298,10 @@ function minSR(jacobian_buf, vmc_buf, minSR_buf, H, ansatz, addrs_n;
     end
 
     # --- 1. Fubini–Study step length ------------------------------------------
-    δlogψ = minSR_buf.Ap                     # (N,) buffer, change in logψ of that caused step
-    mul!(δlogψ, jacobian_buf.J', Δθ)         # J'ᵀΔθ  (J must still be J' from this step)
-    v = sq * norm(δlogψ)                     # speed in state space: ‖J̄ᵀΔθ‖
-    d = η * v                                # F-S distance of the plain SR step
+    δlogψ = minSR_buf.Ap                    # (N,) buffer, change in logψ of that caused step
+    mul!(δlogψ, J', Δθ)                     # J'ᵀΔθ  (J must still be J' from this step)
+    v = sq * norm(δlogψ)                    # speed in state space: ‖J̄ᵀΔθ‖
+    d = η * v                               # F-S distance of the plain SR step
 
     if !isfinite(d)
         @warn "minSR: Fubini–Study distance d = $d is Inf/NaN — skipping update"
@@ -339,6 +342,6 @@ function minSR(jacobian_buf, vmc_buf, minSR_buf, H, ansatz, addrs_n;
     @. θ = θ - η_eff * Δθ
     update!(ansatz, jacobian_buf, θ)          # push weights into the NN model
 
-    return E_mean, variance, last_addr, acceptance, η_eff
+    return E_mean, variance, last_addr, acceptance, η_eff, eig_energies
 end
 

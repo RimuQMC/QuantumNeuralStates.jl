@@ -50,73 +50,83 @@ In that case `E_locs` and `weights` are **not** computed, and their contents are
 meaningless.
 """
 function ctmc_sample!(vmc_buf, jacobian_buf, hamiltonian, addrs_n, ansatz; eclamp::Bool=true)
-    B = length(addrs_n) # batch 
+    rep = ansatz.replicas
+    P = length(addrs_n)                       # parents: B (no replicas) or R*B
 
-    # --- STEP 0: all needed variables from buffer ---------------------------------
-    addrs_m = vmc_buf.addrs_m       
-    ham_diag = vmc_buf.ham_diag     
-    ham_offdiag_buf = vmc_buf.ham_offdiag_buf
+    # --- STEP 0: buffers -------------------------------------------------------------
+    addrs_m           = vmc_buf.addrs_m
+    ham_diag          = vmc_buf.ham_diag          # (P,)
+    ham_offdiag_buf   = vmc_buf.ham_offdiag_buf
     addrs_offdiag_buf = vmc_buf.addrs_offdiag_buf
-    offsets = vmc_buf.offsets
-    accepted = vmc_buf.accepted
-    E_locs = vmc_buf.E_locs                     
-    vals_offdiag_buf = vmc_buf.vals_offdiag_buf
-    weights = vmc_buf.weights               
+    offsets           = vmc_buf.offsets           # (P,)
+    accepted          = vmc_buf.accepted
+    E_locs            = vmc_buf.E_locs
+    vals_offdiag_buf  = vmc_buf.vals_offdiag_buf
+    weights           = vmc_buf.weights
 
-    # --- STEP 1: collect all offdiagonals -----------------------------------------
+    # --- STEP 1: collect off-diagonals of every parent ------------------------------
     mask = ansatz.truncation === nothing ? nothing : ansatz.truncation.mask
-    collect_offdiagonals!(addrs_offdiag_buf, ham_offdiag_buf, ham_diag, offsets, 
+    collect_offdiagonals!(addrs_offdiag_buf, ham_offdiag_buf, ham_diag, offsets,
                           hamiltonian, addrs_n, mask)
     total_offdiag = isempty(offsets) ? 0 : Int(@allowscalar offsets[end])
     total_offdiag == 0 && error("no valid off-diagonals for any walker: the sampler cannot move " *
                                 "(check the truncation mask)")
 
-    # --- STEP 2: NN forward on offdiagonals ---------------------------------------
+    # --- STEP 2: NN on off-diagonals → per-state log|ψ|, sign ------------------------
     vals_offdiag = multi_compute_logψ!(ansatz, addrs_offdiag_buf, vals_offdiag_buf, offsets)
     vals_offdiag_valid = view(vals_offdiag, :, 1:total_offdiag)
-
-    # --- STEP 3: Propose new addresses --------------------------------------------
     m_logψ, m_sign = log_psi!(ansatz, vals_offdiag_valid)
-    if ansatz.meanfield !== nothing 
-        ansatz.meanfield(addrs_offdiag_buf.data, offsets, m_logψ)    # MF on offdiags before proposal
+
+    # --- STEP 3: NN on current configurations (LAST forward pass before backprop) ----
+    vals_n = compute_logψ(ansatz, addrs_n)
+    copyto!(ansatz.model.z_last, vals_n)        # keep raw outputs intact for backprop
+    n_logψ, n_sign = log_psi!(ansatz, ansatz.model.z_last)
+
+    # --- STEP 4: walker inverse (replicas) and ratios of all off-diagonals ----------
+    build_Ψ_inv!(rep, n_logψ, n_sign)                                 # no-op without replicas
+    ρ = offdiag_ratios!(rep, vmc_buf.ratio_buf, n_logψ, n_sign, m_logψ, m_sign,
+                        offsets, total_offdiag)                        # (total,)
+    if ansatz.meanfield !== nothing
+        ansatz.meanfield(ρ, addrs_n, addrs_offdiag_buf.data, offsets)  # method 3, both cases
     end
 
-    ctmc_state_proposal!(addrs_m, addrs_offdiag_buf.data, offsets, m_logψ, E_locs) # E_locs buffer reuse
-
-    # --- STEP 4: NN on starting addresses -----------------------------------------
-    vals_n = compute_logψ(ansatz, addrs_n)
+    # --- STEP 5: propose moves -------------------------------------------------------
+    ctmc_state_proposal!(ansatz, addrs_m, addrs_n, addrs_offdiag_buf.data, offsets, ρ, E_locs)
 
     Random.rand!(E_locs)
-    accepted .= E_locs .< 0.75f0     # move with prob 0.75 → stay with prob 0.25
+    accepted .= E_locs .< 0.75f0                          # (B,) one decision per walker
 
-    # --- STEP 5: E_loc, gradient, and weights calculations ------------------------
+    # --- STEP 6: local energy, weights, gradients ------------------------------------
     if !vmc_buf.start
         grads_n = nothing
     else
-        grads_n = back_jacobian!(ansatz, jacobian_buf)  # (p, B)
-        neuron_statistics(ansatz; idx=vmc_buf.block_idx)
-        jacobian_statistics(ansatz, jacobian_buf.J; idx=vmc_buf.block_idx)
-
-        n_logψ, n_sign = log_psi!(ansatz, vals_n)
-        if ansatz.meanfield !== nothing 
-            ansatz.meanfield(addrs_n, n_logψ)    # MF on original addresses
+        fill!(vmc_buf.clipped, false)
+        calculate_local_energy!(ansatz, vmc_buf, ρ; eclamp=eclamp)     # E_locs + E_L outliers → clipped
+        n_eloc = Int(sum(vmc_buf.clipped))                             # masked by E_L (outliers / NaN)
+        init_gradient_seed!(ansatz, jacobian_buf.δ_init)               # raw NN seed
+        apply_replica_seed!(ansatz, jacobian_buf.δ_init, n_logψ, n_sign,
+                            vmc_buf.clipped; κ_max = 10f0)             # × A, + ill-conditioned → clipped
+        # get_ctmc_weights!(ansatz, weights, ρ, offsets, addrs_n)
+        get_ctmc_weights!(ansatz, weights, ρ, offsets, addrs_n, addrs_offdiag_buf.data, 
+                          vmc_buf.clipped)
+        n_masked = Int(sum(vmc_buf.clipped))                     # all reasons together
+        if n_masked > 10
+            @warn "masked $n_masked / $(length(weights)) walkers (weight 0): " *
+                  "$n_eloc by E_L, $(n_masked - n_eloc) by conditioning / singular / dead"
         end
+        # mask_weights!(weights, vmc_buf.clipped)                        # one masking for everything
+        energy_matrix!(ansatz, vmc_buf, addrs_n, n_logψ, n_sign, m_logψ, m_sign, weights)
 
-        calculate_local_energy!(ansatz, vmc_buf, n_logψ, n_sign, m_logψ, m_sign; eclamp=eclamp) # saved in E_locs
-        get_ctmc_weights!(weights, m_logψ, offsets, n_logψ) # saved in weights
+        J_all = back_jacobian!(ansatz, jacobian_buf)                   # (p, R·B)
+        grads_n = reduce_replicas!(rep, J_all)                         # (p, B)
+
+        neuron_statistics(ansatz; idx = vmc_buf.block_idx)
+        jacobian_statistics(ansatz, J_all; idx = vmc_buf.block_idx)
     end
 
-    # --- STEP 6: new sampled addresses --------------------------------------------
-    addrs_n .= ifelse.(accepted, addrs_m, addrs_n)
-    new_addrs = addrs_n # reference for addrs_n 
-    acc = sum(accepted) / B
+    # --- STEP 7: move accepted walkers (addrs_n is old until here) -------------------
+    update_addresses!(ansatz, addrs_n, addrs_m, accepted)
+    acc = sum(accepted) / length(accepted)
 
-    # --- RETURNS ------------------------------------------------------------------
-    # new_addrs: (B,) next walker positions -> CPU/GPU
-    # E_locs:    (B,) local energies        -> CPU/GPU
-    # weights:   (B,) sampler weights       -> CPU/GPU
-    # grads_n:   (p,B) gradients            -> CPU/GPU
-    # acc:       acceptance over batch input ([0,1] -> 0.75 = 75%)
-    return new_addrs, E_locs, weights, grads_n, acc
+    return addrs_n, E_locs, weights, grads_n, acc
 end
-

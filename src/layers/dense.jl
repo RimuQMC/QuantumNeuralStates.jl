@@ -76,7 +76,8 @@ function Dense(channels::Pair{Int,Int}, acts::NTuple{N,Function};
     T = Float32
     std = _init_std(T, in, out, acts)     # see note below re: He/Glorot dispatch
     W = device(randn(T, out, in) .* std .* T(init_scale))
-    b = device(zeros(T, out))
+    b = device(T[_init_bias(T, act) for act in acts])       # tanh rows start at 1
+    # b = device(zeros(T, out))
     a = device(zeros(T, out, batch))
     z = device(zeros(T, out, batch))
 

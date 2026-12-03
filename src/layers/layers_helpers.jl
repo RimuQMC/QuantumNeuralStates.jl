@@ -121,4 +121,7 @@ mutable struct MultiForwardLayer{A<:AbstractArray,L}
     end
 end
             
-
+# initial bias per output row, chosen by its activation
+_init_bias(::Type{T}, act) where {T} = zero(T)                    # identity, relu, … → 0
+_init_bias(::Type{T}, ::typeof(tanh)) where {T} = one(T)          # tanh → 1 (node-free start)
+_init_bias(::Type{T}, ::typeof(tanh_fast)) where {T} = one(T)

@@ -96,9 +96,10 @@ function vmc_energy(H, ansatz, addrs_n, vmc_buf, jacobian_buf;
         error("E_locs contain NaN/Inf: extrema = $(extrema(E_locs))")
 
 
-    E_mean, variance = local_energy_stats!(vmc_buf, E_locs, weights, ansatz.model.batch)
+    E_mean, variance = local_energy_stats!(vmc_buf, E_locs, weights, ansatz.B)
+    eigen_energies = diagonalize_energies!(ansatz)
 
-    return E_mean, variance, addrs_n, acceptance, weights
+    return E_mean, variance, addrs_n, acceptance, weights, grads_n, eigen_energies
 end
 
 """

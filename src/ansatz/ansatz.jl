@@ -90,20 +90,22 @@ mutable struct NeuralAnsatz{T<:Real,TH<:Real,A,H,AT<:AnsatzType,M,XA<:AbstractAr
                             D,GR<:GPUGrowRowBuffer,GC<:GPUGrowColumnBuffer,AI<:AbstractArray{Int32}, 
                             F,MN<:Union{Nothing,Int},MFB<:Union{Nothing,MultiForwardBuffer},
                             MF<:Union{Nothing,MeanField},TR<:Union{Nothing,TruncationBuffer},
+                            RP<:Union{Nothing,Replicas},
                             NS<:Union{Bool,String},JS<:Union{Bool,String}} <: Gutzwiller.AbstractAnsatz{A,TH,0}
     ansatz_type::AT
     hamiltonian::H
     model::M
-    logψ_centering::T   # centers model output corresponding to ψ amplitude
+    B::Int                  # number of walkers
+    logψ_centering::T       # centers model output corresponding to largest NN output
 
     # Rimu FCIQMC helper buffers dynamically filled 
     addrs_buffer::XA
     result_buffer::XR
     result_dict::D
     first_iter::Bool
-    addrs_device::GR       # addrs collection (n,1)
-    vals_device::GC        # (out_dim, n) network outputs 
-    off_device::AI         # (1,) tmp needed for multi_compute_logψ!
+    addrs_device::GR        # addrs collection (n,1)
+    vals_device::GC         # (out_dim, n) network outputs 
+    off_device::AI          # (1,) tmp needed for multi_compute_logψ!
 
     # helper functions for Input preparation
     input_scale_func::F
@@ -119,19 +121,29 @@ mutable struct NeuralAnsatz{T<:Real,TH<:Real,A,H,AT<:AnsatzType,M,XA<:AbstractAr
     # Truncation
     truncation::TR
 
+    # Replicas (NES determinant): network batch = R·B, column c = (r - 1)·B + b
+    R::Int                 # number of replicas (= number of states J), 1 = ground state
+    replicas::RP           # nothing for R = 1, otherwise Replicas buffers
+
     # Neuron Health Statistics
     neuron_statistics::NS
     jacobian_statistics::JS
 end
-function NeuralAnsatz(ansatz_type::AnsatzType, hamiltonian, model, batch_size; 
+function NeuralAnsatz(ansatz_type::AnsatzType, hamiltonian, model; 
                     input_scale_func=identity, max_norm::Union{Nothing, Int}=nothing, 
                     multi_forward_buffer=nothing, mean_field::Bool=false, truncation=nothing,
+                    replicas::Int=1,
                     neuron_statistics::Union{Bool,String}=false, jacobian_statistics::Union{Bool,String}=false
     )
     AT=typeof(ansatz_type)
+    R = replicas
+    R >= 1 || throw(ArgumentError("replicas must be ≥ 1 (got $R)"))
+    B = Int(model.batch / R)
+
     # safe check of ansatz_type and number of model outputs
-    @assert (ansatz_type.num_outputs == size(last(model.layers).z, 1)) "" * 
-            "Number of outputs in model (neural network) does not correspond with ansatz_type!"
+    @assert (ansatz_type.num_outputs * R == size(last(model.layers).z, 1)) "" * 
+            "Number of outputs in model (neural network) does not correspond with " *
+            "ansatz_type × replicas ($(ansatz_type.num_outputs) × $R)!"
     model.enc isa NoEncoding &&
     error("NeuralAnsatz needs an encoding that maps Fock states to network inputs " *
           "(OccupationEncoding or MomentumEncoding); NoEncoding is for plain NN use")
@@ -194,20 +206,30 @@ function NeuralAnsatz(ansatz_type::AnsatzType, hamiltonian, model, batch_size;
     trun = build_truncation(hamiltonian, truncation, backend)
     TR=typeof(trun)
 
+    # replicas (J = R states, determinant over R replicas)
+    rep = R == 1 ? nothing : Replicas(backend, T, R, R, B, n_params(model))
+    if rep !== nothing                                   # per-state centering: max of each log row
+        S = ansatz_type.num_outputs
+        _kernel_state_max!(backend)(rep.logψ_centering, view(nn_output, 1:S:(S * R), :);
+                                    ndrange = R)
+    end
+    RP = typeof(rep)
+
     NS=typeof(neuron_statistics); JS=typeof(jacobian_statistics)
 
-    return NeuralAnsatz{T,TH,A,H,AT,M,XA,XR,D,GR,GC,AI,F,MN,MFB,MF,TR,NS,JS}(
-                ansatz_type, hamiltonian, model, logψ_centering,
+    return NeuralAnsatz{T,TH,A,H,AT,M,XA,XR,D,GR,GC,AI,F,MN,MFB,MF,TR,RP,NS,JS}(
+                ansatz_type, hamiltonian, model, B, logψ_centering,
                 addrs_buffer, result_buffer, result_dict, first_iter, 
                 addrs_device, vals_device, off_device,
                 input_scale_func, max_norm, normalisation, multiforward_buffer, 
-                meanfield, trun, neuron_statistics, jacobian_statistics)
+                meanfield, trun, R, rep, neuron_statistics, jacobian_statistics)
 end
 
 function Base.show(io::IO, ::MIME"text/plain", a::NeuralAnsatz)
     rows = (
         "hamiltonian" => _typename(a.hamiltonian),
         "ansatz type" => _typename(a.ansatz_type) * "()",
+        "replicas" => a.R,
         "input scale" => string(_funcname(a.input_scale_func),
                                          ", max_norm = ", repr(a.max_norm)),
         "multi-forward buffer" => _flag_mem(a.multi_forward_buffer),

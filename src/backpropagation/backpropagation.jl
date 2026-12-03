@@ -211,8 +211,7 @@ result into `jac.J` (via [`flatten_jacobian!`](@ref)). `jac.J` has shape `(p, ba
 each column is one sample's full gradient with respect to the flat parameter vector `θ`.
 """
 function back_jacobian!(ansatz, jac::JacobianBuffer)
-    δ_init = init_gradient_seed!(ansatz, jac.δ_init)
-    _backprop!(δ_init, jac.zipped, jac.ln_zipped)
+    _backprop!(jac.δ_init, jac.zipped, jac.ln_zipped)
     flatten_jacobian!(jac)
     return jac.J
 end
