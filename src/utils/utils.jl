@@ -299,7 +299,7 @@ function final_elocs_statistics!(vmc_sampler, vmc_buf, jac_buf, H, addrs, ansatz
                  title = "total occupation ($(length(N_all)) samples)")
         p2 = bar(1:M, n_mode; label = "",
                  xlabel = "mode k", ylabel = "average occupation ⟨n_k⟩",
-                 title = "average occupation per mode", xticks = 1:M)
+                 title = "average occupation per mode")#, xticks = 1:M)
         p = plot(p1, p2; layout = (2, 1), size = (750, 700))
         savefig(p, occ_file)
         println("occupation plots saved to $occ_file")

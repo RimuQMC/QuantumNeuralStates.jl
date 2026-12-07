@@ -37,7 +37,7 @@ model = Chain(input,
               Dense(100=>100, tanh; batch=batch, device=device, layer_norm=true), 
               # Dense(50=>50, tanh; batch=batch, device=device, layer_norm=true), 
               Dense(100=>100, tanh; batch=batch, device=device, layer_norm=true), 
-              Dense(100=>2*replic, (identity, tanh, identity, tanh, identity, tanh); batch=batch, device=device, init_scale=1);
+              Dense(100=>2*replic, (identity, tanh); batch=batch, device=device, init_scale=1);
               # Dense(500=>1, identity; batch=batch, device=device); 
 
               # Conv((3,3), nchannels(input)=>32, act; batch=batch, device=device, pad=pad),
@@ -69,7 +69,7 @@ phases = [
         block_size = 10, 
         block_min  = 6, 
         patience   = 3,
-        max_epochs = 500,
+        max_epochs = 50,
     ),
 ]
 
@@ -82,14 +82,14 @@ phases = [
 # SAVE_MARKOV = false
 # OCCFILE = "./test_replicas/fig/example_walker_distro_alpha10_1.pdf" # saving plot of final walker distribution
 # OCC_PLOT = true
-SAVEFILE = "./test_replicas/weights/Froehlich_2D_225_alpha3_l5_1.txt"
-SAVE_WEIGHTS = true
-LOADFILE = "./test_replicas/weights/test_replicas2mf_3.txt"
+SAVEFILE = "./test_replicas/weights/Froehlich_2D_225_alpha3_l5_new_1.txt"
+SAVE_WEIGHTS = false
+LOADFILE = "./test_replicas/weights/Froehlich_2D_225_alpha3_l5_2.txt"
 LOAD_WEIGHTS = false
 MARKOVFILE = "MarkovChain.txt" # saving Markov Chain
 SAVE_MARKOV = false
-OCCFILE = "./test_replicas/fig/Froehlich_2D_225_alpha3_l5_1.pdf" # saving plot of final walker distribution
-OCC_PLOT = true
+OCCFILE = "./test_replicas/fig/Froehlich_2D_225_alpha3_l5_new_1.pdf" # saving plot of final walker distribution
+OCC_PLOT = false
 
 # --------------------------------------------------------------------------------------------------------------------------------------
 # TRAINING LOOP

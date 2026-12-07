@@ -43,6 +43,22 @@ Clipping counters node-like instabilities, where ``\\psi(n) \\approx 0`` makes
 the ratio blow up. These occur not only at true nodes of the wave function but also
 with a not-yet-trained neural network, whose output can resemble a node.
 """
+
+"""
+    calculate_local_energy!(ansatz, vmc_buf, ρ; eclamp=true)
+
+(… your original description …)
+
+◆ CHANGED: with replicas `ρ` holds the unnormalized ratios ρ̃ = det Â_b · ρ
+(see [`offdiag_ratios!`](@ref)), so
+
+    E_loc(X_b) = Σ_r H_{x_r x_r} + (1 / det Â_b) · Σ_r Σ_{x'} H_{x_r x'} ρ̃_{x'} .
+
+Without replicas the factor is 1. Near a node 1/det is large and E_loc becomes an
+outlier (clipped by [`elocs_clamping!`](@ref)); its CTMC weight ∝ |det| is small
+anyway. Invalid walkers (sgndet = 0) get only the diagonal part.
+"""
+
 function calculate_local_energy!(ansatz, vmc_buf::VMCBuffer, ρ; eclamp::Bool=true)
     R, B = ansatz.R, ansatz.B
 
@@ -51,32 +67,35 @@ function calculate_local_energy!(ansatz, vmc_buf::VMCBuffer, ρ; eclamp::Bool=tr
     offsets = vmc_buf.offsets                       # (R·B,) cumulative
     E_locs = vmc_buf.E_locs                         # (B,)
     median_cpu = vmc_buf.median_cpu                 # (B,) copy of E_locs
+    logdet, sgndet = _det_args(ansatz.replicas)     # ◆ NEW
 
     backend = KernelAbstractions.get_backend(E_locs)
-    _local_energy_kernel!(backend)(E_locs, ham_diag, offsets, ham_offdiag, ρ, B, R;
-                                   ndrange = B)
+    _local_energy_kernel!(backend)(E_locs, ham_diag, offsets, ham_offdiag, ρ,
+                                   logdet, sgndet, B, R; ndrange = B)        # ◆ CHANGED
 
     eclamp && elocs_clamping!(E_locs, median_cpu, vmc_buf.clipped)
     return nothing
 end
 
 @kernel function _local_energy_kernel!(E_locs, @Const(ham_diag), @Const(offsets),
-                                       @Const(ham_offdiag), @Const(ρ), B, R)
+                                       @Const(ham_offdiag), @Const(ρ),
+                                       logdet, sgndet, B, R)                 # ◆ CHANGED
     b = @index(Global, Linear)                      # walker
     T = eltype(E_locs)
 
     @inbounds begin
-        total = zero(T)
+        diag_sum = zero(T)                          # ◆ CHANGED: diagonal / off-diagonal split
+        off_sum = zero(T)
         for r in 1:R
             p = (r - 1) * B + b                     # replica r of walker b
-            total += ham_diag[p]                    # H_{x_r x_r}
+            diag_sum += ham_diag[p]                 # H_{x_r x_r}
             start = _column_start(offsets, p)
             for g in (start + 1):Int(offsets[p])
-                k = g - start                       # row of ham_offdiag in column p
-                total += ham_offdiag[k, p] * ρ[g]   # H_{x_r x'} · D(X_{r←x'}) / D(X)
+                k = g - start
+                off_sum += ham_offdiag[k, p] * ρ[g] # H_{x_r x'} · ρ̃_{x'}
             end
         end
-        E_locs[b] = total
+        E_locs[b] = diag_sum + off_sum * _inv_det(logdet, sgndet, b, T)   # ◆ NEW: · 1/det
     end
     return nothing
 end
@@ -148,48 +167,23 @@ function elocs_clamping!(E_locs, median_cpu, mask; q::Float32 = 0.99f0, n_q::Flo
     # end
     return E_locs
 end
-# function elocs_clamping!(E_locs, median_cpu, mask; q::Float32 = 0.99f0, n_q::Float32 = 10f0)
-#     # P11 (1): non-finite local energies are ALWAYS masked, whatever happens below
-#     mask .= .!isfinite.(E_locs)
-#
-#     copyto!(median_cpu, E_locs)
-#     med = median!(median_cpu)
-#     if !isfinite(med)
-#         @warn "elocs_clamping!: median = $med non-finite — skipping clipping"
-#         return E_locs
-#     end
-#     median_cpu .= abs.(median_cpu .- med)       # reuse buffer: |E − med| - distance from median
-#     dq = Float32(quantile!(median_cpu, q))      # 99th percentile, in place
-#     if !(isfinite(dq) && dq > 0f0)
-#         @warn "elocs_clamping!: q-quantile spread = $dq degenerate/non-finite — skipping clipping"
-#         fill!(mask, false)
-#         return E_locs
-#     end
-#     width = n_q * dq
-#     mask .= abs.(E_locs .- med) .> width        # outlier mask from the unclamped values
-#     n_clipped = count(>(width), median_cpu)     # same count, on the host copy
-#     if n_clipped > 0
-#         E_locs .= clamp.(E_locs, med - width, med + width)
-#     end
-#     if n_clipped > 5                            # only warn if unusually many
-#         @warn "elocs_clamping!: removed $n_clipped / $(length(median_cpu)) samples (weight 0) " *
-#               "beyond ±$(width) (= $(n_q) × q$(q) spread)"
-#     end
-#     return E_locs
-# end
 
 """
-    energy_matrix!(ansatz, vmc_buf, n_logψ, n_sign, m_logψ, m_sign, weights) -> E_mat
+    energy_matrix!(ansatz, vmc_buf, addrs_n, n_logψ, n_sign, m_logψ, m_sign, weights) -> E_mat
 
-Weighted Monte Carlo estimate of the J×J energy matrix in the basis of the network states,
+Weighted Monte Carlo estimate of the J×J energy matrix,
 
-    Ē[k, i] = Σ_b w_b Σ_r Ψ_b^{-1}[r, k] (HΨ)_b[i, r]   →   (S⁻¹H)[k, i],
-    (HΨ)_b[i, r] = H_{x_r x_r} ψ_i(x_r) + Σ_{x'} H_{x_r x'} ψ_i(x'),
+    Ē[k, i] = Σ_b w_b Σ_r Ψ_b^{-1}[r, k] (HΨ)_b[i, r]   →   (S⁻¹H)[k, i].
 
-whose trace equals the weighted mean of the (unclamped) local energies and whose
-eigenvalues are the individual energies. Per-walker matrices are written into `rep.Ψn`
-(scratch after the inversion), the result into `rep.E_mat`. No-op without replicas.
-Needs [`build_Ψ_inv!`](@ref) and normalized `weights`.
+◆ CHANGED: with the stored quantities (Ψ̃ = column-shifted, Â = D Ψ̃, D = diag(e^{−γ})):
+
+    Ψ̃_b^{-1}[r, k] = adj(Â_b)[r, k] · e^{−γ_{k,b}} / det Â_b
+    E_b[k, i]      = sign(det) · e^{−log|det| − γ_k} · Σ_r adj[r, k] (HΨ̃)_b[i, r]
+
+β cancels within each column; γ and det are undone exactly, so every walker is in the
+same (α-gauged) basis and the average is valid. Walkers in `vmc_buf.clipped` contribute
+0; a walker whose factors overflow is set to 0 as well (extreme node cases, weight ≈ 0).
+No-op without replicas.
 """
 energy_matrix!(ansatz, vmc_buf, addrs_n, n_logψ, n_sign, m_logψ, m_sign, weights) =
     energy_matrix!(ansatz.replicas, ansatz, vmc_buf, addrs_n, n_logψ, n_sign, m_logψ, m_sign, weights)
@@ -202,8 +196,9 @@ function energy_matrix!(rep::Replicas, ansatz, vmc_buf, addrs_n, n_logψ, n_sign
     mf_func, params = mf === nothing ? (nothing, nothing) : (mf.func, mf.params)
     E_walker = rep.Ψn                                       # (J, J, B) scratch
     backend = KernelAbstractions.get_backend(E_walker)
-    _kernel_energy_matrix!(backend)(E_walker, rep.Ψn_inv, rep.singular, n_logψ, n_sign,
-                                    m_logψ, m_sign, vmc_buf.ham_diag,
+    _kernel_energy_matrix!(backend)(E_walker, rep.Ψn_adj, rep.logdet, rep.sgndet,   # ◆ CHANGED
+                                    rep.logβ, rep.logγ, vmc_buf.clipped,             # ◆ NEW
+                                    n_logψ, n_sign, m_logψ, m_sign, vmc_buf.ham_diag,
                                     vmc_buf.ham_offdiag_buf.data, vmc_buf.offsets,
                                     addrs_n, vmc_buf.addrs_offdiag_buf.data,
                                     mf_func, params, B; ndrange = B)
@@ -211,37 +206,56 @@ function energy_matrix!(rep::Replicas, ansatz, vmc_buf, addrs_n, n_logψ, n_sign
     return rep.E_mat
 end
 
-@kernel function _kernel_energy_matrix!(E_walker, @Const(Ψn_inv), @Const(singular),
+@kernel function _kernel_energy_matrix!(E_walker, @Const(adj), @Const(logdet), @Const(sgndet),  # ◆ CHANGED
+                                        @Const(logβ), @Const(logγ), @Const(mask_E),             # ◆ NEW
                                         @Const(n_logψ), n_sign, @Const(m_logψ), m_sign,
                                         @Const(ham_diag), @Const(ham_offdiag),
                                         @Const(offsets), @Const(addrs_n), @Const(addrs_offdiag),
                                         mf_func, params, B)
     b = @index(Global, Linear)                              # walker
-    J = size(Ψn_inv, 2)                                     # Ψn_inv is (R, J, B)
+    J = size(adj, 2)                                        # adj is (R, J, B)
     T = eltype(E_walker)
 
     for i in 1:J, k in 1:J                                  # own slice, zero first
         E_walker[k, i, b] = zero(T)
     end
 
-    if !singular[b]                                         # singular: stays 0 (weight is 0)
+    if !mask_E[b]                                           # ◆ CHANGED: was !singular[b]
+        # Σ_r adj[r, k] (HΨ̃)[i, r]   (bounded, no det yet)
         for r in 1:J
             p = (r - 1) * B + b                             # replica r of walker b
+            β = logβ[p]                                     # ◆ NEW
             start = _column_start(offsets, p)
             v_p = _mf_log(mf_func, params, addrs_n[p], T)   # log G(x_r), once per column
             for i in 1:J
-                # (HΨ)_b[i, r] = H_{x_r x_r} ψ_i(x_r) + Σ_g H_{x_r x'_g} G(x'_g)/G(x_r) ψ_i(x'_g)
+                # (HΨ̃)_b[i, r] = H_{x_r x_r} ψ̃_i(x_r) + Σ_g H_{x_r x'_g} G(x'_g)/G(x_r) ψ̃_i(x'_g)
                 total = ham_diag[p] * _sign_at(n_sign, i, p) *
-                        exp(clamp(n_logψ[i, p], T(-80), T(80)))
+                        exp(max(n_logψ[i, p] - β, T(-80)))                        # ◆ CHANGED: − β
                 for g in (start + 1):Int(offsets[p])
                     k_row = g - start
                     v_g = _mf_log(mf_func, params, addrs_offdiag[k_row, p], T)
                     total += ham_offdiag[k_row, p] * _mf_factor(v_g, v_p, T) *
-                             _sign_at(m_sign, i, g) * exp(clamp(m_logψ[i, g], T(-80), T(80)))
+                             _sign_at(m_sign, i, g) * exp(clamp(m_logψ[i, g] - β, T(-80), T(60)))  # ◆ CHANGED
                 end
-                for k in 1:J                                # E_L[k, i] += Ψ⁻¹[r, k] (HΨ)[i, r]
-                    E_walker[k, i, b] += Ψn_inv[r, k, b] * total
+                for k in 1:J
+                    E_walker[k, i, b] += adj[r, k, b] * total               # ◆ CHANGED: adj
                 end
+            end
+        end
+
+        # ◆ NEW: row k × sign(det) · e^{−log|det| − γ_k}
+        ok = true
+        for k in 1:J
+            f = sgndet[b] * exp(min(-logdet[b] - logγ[k, b], T(80)))
+            for i in 1:J
+                v = E_walker[k, i, b] * f
+                isfinite(v) || (ok = false)
+                E_walker[k, i, b] = v
+            end
+        end
+        if !ok
+            for i in 1:J, k in 1:J
+                E_walker[k, i, b] = zero(T)
             end
         end
     end

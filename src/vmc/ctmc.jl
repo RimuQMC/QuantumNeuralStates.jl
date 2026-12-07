@@ -1,8 +1,9 @@
 # using KernelAbstractions
 
 """
-    ctmc_sample!(vmc_buf, jacobian_buf, hamiltonian, addrs_n, ansatz; eclamp=true)
-        -> new_addrs, E_locs, weights, grads_n, acc
+    ctmc_sample!(vmc_buf, jacobian_buf, hamiltonian, addrs_n, ansatz;
+                eclamp=true, κ_max = 100f0)
+                    -> new_addrs, E_locs, weights, grads_n, acc
 
 Perform one step of the lazy Continuous-Time Monte Carlo (CTMC) sampler for VMC.
 
@@ -30,14 +31,19 @@ probability `0.25`. The stationary distribution is unchanged.
 * `addrs_n`: current walker addresses (length = batch size `B`). Updated in place.
 * `ansatz`: wave-function ansatz, see [`NeuralAnsatz`](@ref).
 
+◆ NEW: masks and weights
+* `weights` (returned) / `vmc_buf.clipped`: energy, variance, energy matrix.
+* `vmc_buf.weights_grad` / `vmc_buf.grad_mask`: gradient, **must be used in minSR**.
+
 # Keywords
-* `eclamp::Bool=true`: clip outlying local energies, see
-  [`calculate_local_energy!`](@ref) and [`elocs_clamping!`](@ref).
+* `eclamp::Bool=true`: clip outlying local energies ([`elocs_clamping!`](@ref)).
+* `κ_max=100f0`: conditioning threshold of the gradient seed.                   ◆ NEW
 
 # Returns
 * `new_addrs`: `(B,)` next walker positions (the same array as `addrs_n`).
 * `E_locs`: `(B,)` local energies of the configurations `n`.
-* `weights`: `(B,)` CTMC residence-time weights.
+* `weights`: (B,) CTMC weights for energy, variance and energy matrix.
+* `weights_grad`: (B,) gradient weights (gradient mask applied).
 * `grads_n`: `(p, B)` per-sample gradients of `log ψ(n)`, or `nothing` if `vmc_buf.start`
   is `false`.
 * `acc`: fraction of walkers that moved, in `[0, 1]`.
@@ -49,20 +55,26 @@ When `vmc_buf.start` is `false` (e.g. during burn-in), only the walkers are adva
 In that case `E_locs` and `weights` are **not** computed, and their contents are
 meaningless.
 """
-function ctmc_sample!(vmc_buf, jacobian_buf, hamiltonian, addrs_n, ansatz; eclamp::Bool=true)
+function ctmc_sample!(vmc_buf, jacobian_buf, hamiltonian, addrs_n, ansatz;
+                      eclamp::Bool = true, κ_max = 100f0)                       # ◆ CHANGED
     rep = ansatz.replicas
-    P = length(addrs_n)                       # parents: B (no replicas) or R*B
+    B = ansatz.B                                                               # ◆ NEW
 
     # --- STEP 0: buffers -------------------------------------------------------------
     addrs_m           = vmc_buf.addrs_m
-    ham_diag          = vmc_buf.ham_diag          # (P,)
+    ham_diag          = vmc_buf.ham_diag
     ham_offdiag_buf   = vmc_buf.ham_offdiag_buf
     addrs_offdiag_buf = vmc_buf.addrs_offdiag_buf
-    offsets           = vmc_buf.offsets           # (P,)
+    offsets           = vmc_buf.offsets
     accepted          = vmc_buf.accepted
     E_locs            = vmc_buf.E_locs
     vals_offdiag_buf  = vmc_buf.vals_offdiag_buf
     weights           = vmc_buf.weights
+    weights_grad      = vmc_buf.weights_grad
+    clipped           = vmc_buf.clipped                                        # ◆ NEW
+    grad_mask         = vmc_buf.grad_mask                                      # ◆ NEW
+
+    fill!(grad_mask, false)                     # ◆ NEW: filled from STEP 4 on
 
     # --- STEP 1: collect off-diagonals of every parent ------------------------------
     mask = ansatz.truncation === nothing ? nothing : ansatz.truncation.mask
@@ -82,15 +94,15 @@ function ctmc_sample!(vmc_buf, jacobian_buf, hamiltonian, addrs_n, ansatz; eclam
     copyto!(ansatz.model.z_last, vals_n)        # keep raw outputs intact for backprop
     n_logψ, n_sign = log_psi!(ansatz, ansatz.model.z_last)
 
-    # --- STEP 4: walker inverse (replicas) and ratios of all off-diagonals ----------
-    build_Ψ_inv!(rep, n_logψ, n_sign)                                 # no-op without replicas
+    # --- STEP 4: adj/det of the equilibrated walker matrices, ratios -----------------
+    build_adj!(rep, n_logψ, n_sign, grad_mask)                        # ◆ CHANGED (was build_Ψ_inv!)
     ρ = offdiag_ratios!(rep, vmc_buf.ratio_buf, n_logψ, n_sign, m_logψ, m_sign,
-                        offsets, total_offdiag)                        # (total,)
+                        offsets, total_offdiag)                        # ◆ CHANGED: ρ̃ with replicas
     if ansatz.meanfield !== nothing
-        ansatz.meanfield(ρ, addrs_n, addrs_offdiag_buf.data, offsets)  # method 3, both cases
+        ansatz.meanfield(ρ, addrs_n, addrs_offdiag_buf.data, offsets)  # multiplicative → fine with ρ̃
     end
 
-    # --- STEP 5: propose moves -------------------------------------------------------
+    # --- STEP 5: propose moves (dead walkers escape) ----------------------------------
     ctmc_state_proposal!(ansatz, addrs_m, addrs_n, addrs_offdiag_buf.data, offsets, ρ, E_locs)
 
     Random.rand!(E_locs)
@@ -100,21 +112,34 @@ function ctmc_sample!(vmc_buf, jacobian_buf, hamiltonian, addrs_n, ansatz; eclam
     if !vmc_buf.start
         grads_n = nothing
     else
-        fill!(vmc_buf.clipped, false)
-        calculate_local_energy!(ansatz, vmc_buf, ρ; eclamp=eclamp)     # E_locs + E_L outliers → clipped
-        n_eloc = Int(sum(vmc_buf.clipped))                             # masked by E_L (outliers / NaN)
-        init_gradient_seed!(ansatz, jacobian_buf.δ_init)               # raw NN seed
-        apply_replica_seed!(ansatz, jacobian_buf.δ_init, n_logψ, n_sign,
-                            vmc_buf.clipped; κ_max = 10f0)             # × A, + ill-conditioned → clipped
-        # get_ctmc_weights!(ansatz, weights, ρ, offsets, addrs_n)
-        get_ctmc_weights!(ansatz, weights, ρ, offsets, addrs_n, addrs_offdiag_buf.data, 
-                          vmc_buf.clipped)
-        n_masked = Int(sum(vmc_buf.clipped))                     # all reasons together
-        if n_masked > 10
-            @warn "masked $n_masked / $(length(weights)) walkers (weight 0): " *
-                  "$n_eloc by E_L, $(n_masked - n_eloc) by conditioning / singular / dead"
+        fill!(clipped, false)
+
+        # energy mask: E_L outliers / non-finite
+        calculate_local_energy!(ansatz, vmc_buf, ρ; eclamp = eclamp)
+        n_eloc = Int(sum(clipped))
+
+        # ◆ CHANGED: gradient mask = invalid (from build_adj!) + ill-conditioned / non-finite seeds
+        n_bad = Int(sum(grad_mask))
+        init_gradient_seed!(ansatz, jacobian_buf.δ_init)
+        apply_replica_seed!(ansatz, jacobian_buf.δ_init, n_logψ, n_sign, grad_mask;
+                            κ_max = κ_max)                             # ◆ CHANGED: grad_mask, not clipped
+        n_cond = Int(sum(grad_mask)) - n_bad
+
+        # energy weights |det| / Γ̃: dead walkers → clipped
+        get_ctmc_weights!(ansatz, weights, ρ, offsets, addrs_n, addrs_offdiag_buf.data, clipped)
+        n_E = Int(sum(clipped))
+
+        # ◆ NEW: gradient weights from grad_mask ∪ clipped
+        grad_mask .|= clipped
+        grad_weights!(weights_grad, weights, grad_mask)
+        n_G = Int(sum(grad_mask))
+
+        # ◆ CHANGED: separate diagnostics
+        if n_E > 10 || n_G > 10
+            @warn "energy-masked $n_E / $B (E_L $n_eloc, dead $(n_E - n_eloc)); " *
+                  "gradient-masked $n_G / $B (invalid $n_bad, κ > $κ_max: $n_cond)"
         end
-        # mask_weights!(weights, vmc_buf.clipped)                        # one masking for everything
+
         energy_matrix!(ansatz, vmc_buf, addrs_n, n_logψ, n_sign, m_logψ, m_sign, weights)
 
         J_all = back_jacobian!(ansatz, jacobian_buf)                   # (p, R·B)
@@ -128,5 +153,5 @@ function ctmc_sample!(vmc_buf, jacobian_buf, hamiltonian, addrs_n, ansatz; eclam
     update_addresses!(ansatz, addrs_n, addrs_m, accepted)
     acc = sum(accepted) / length(accepted)
 
-    return addrs_n, E_locs, weights, grads_n, acc
+    return addrs_n, E_locs, weights, weights_grad, grads_n, acc
 end

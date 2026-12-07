@@ -4,103 +4,193 @@
 @inline _sign_at(s::AbstractArray, j, c) = s[j, c]
 @inline _sign_at(s::Number, j, c) = s
 
+@inline _inv_det(::Nothing, ::Nothing, b, ::Type{T}) where {T} = one(T)
+@inline _inv_det(logdet, sgndet, b, ::Type{T}) where {T} =
+    sgndet[b] * exp(min(-logdet[b], T(80)))                 # 1 / det Â_b, 0 if invalid
 
-@kernel function _kernel_build_Ψ!(Ψn, @Const(n_logψ), @Const(n_sign), B)
+@inline _abs_det(::Nothing, b, ::Type{T}) where {T} = one(T)
+@inline _abs_det(logdet, b, ::Type{T}) where {T} = exp(logdet[b])   # |det Â_b|
+
+# ◆ NEW (replaces _kernel_build_Ψ! + _kernel_inv_batched!), one thread per walker
+@kernel function _kernel_adj_batched!(adj, A, logdet, sgndet, logβ, logγ, grad_mask,
+                                      @Const(n_logψ), n_sign, B)
     b = @index(Global)
-    J, R = size(Ψn, 1), size(Ψn, 2)
-    T = eltype(Ψn)
-    for r in 1:R
-        col = (r - 1) * B + b
+    J = size(A, 1)
+    T = eltype(A)
+    δ = eps(T)
+    ok = true
+
+    # --- 1) column shifts β_c = max_j logψ[j, c] -------------------------------------
+    for r in 1:J
+        c = (r - 1) * B + b
+        β = T(-Inf)
         for j in 1:J
-            Ψn[j, r, b] = _sign_at(n_sign, j, col) * exp(clamp(n_logψ[j, col], T(-80), T(80)))
+            v = n_logψ[j, c]
+            (isnan(v) || v == T(Inf)) && (ok = false)      # −Inf (ψ = 0) is legitimate
+            β = max(β, v)
+        end
+        isfinite(β) || (β = zero(T))                       # all-zero column: det = 0, fine
+        logβ[c] = β
+    end
+
+    # --- 2) row shifts γ_{j,b} = max_r (logψ[j, c] − β_c) ≤ 0 ------------------------
+    for j in 1:J
+        γ = T(-Inf)
+        for r in 1:J
+            c = (r - 1) * B + b
+            γ = max(γ, n_logψ[j, c] - logβ[c])
+        end
+        isfinite(γ) || (γ = zero(T))                       # state j zero on all replicas
+        logγ[j, b] = γ
+    end
+
+    # --- 3) Â_b (|entries| ≤ 1) and the identity on the right-hand side ---------------
+    for r in 1:J
+        c = (r - 1) * B + b
+        for j in 1:J
+            A[j, r, b] = _sign_at(n_sign, j, c) *
+                         exp(max(n_logψ[j, c] - logβ[c] - logγ[j, b], T(-80)))
+        end
+    end
+    for i in 1:J, jj in 1:J
+        adj[i, jj, b] = i == jj ? one(T) : zero(T)
+    end
+
+    # --- 4) Gauss–Jordan: [Â | I] → [I | Â^{-1}], det = sign · Π pivots ----------------
+    log_abs = zero(T)
+    sgn = one(T)
+    if ok
+        for k in 1:J
+            p = k
+            amax = abs(A[k, k, b])                         # pivot search in column k
+            for i in (k + 1):J
+                v = abs(A[i, k, b])
+                if v > amax
+                    amax = v; p = i
+                end
+            end
+            if p != k                                      # row swap in both halves
+                for jj in k:J
+                    tmp = A[k, jj, b]; A[k, jj, b] = A[p, jj, b]; A[p, jj, b] = tmp
+                end
+                for jj in 1:J
+                    tmp = adj[k, jj, b]; adj[k, jj, b] = adj[p, jj, b]; adj[p, jj, b] = tmp
+                end
+                sgn = -sgn                                 # swap flips the sign of det
+            end
+            piv = A[k, k, b]
+            if abs(piv) < δ                                # numerically zero → ±eps
+                piv = signbit(piv) ? -δ : δ
+                A[k, k, b] = piv
+            end
+            log_abs += log(abs(piv))
+            piv < zero(T) && (sgn = -sgn)
+
+            inv_piv = one(T) / piv                         # normalize pivot row
+            for jj in k:J
+                A[k, jj, b] *= inv_piv
+            end
+            for jj in 1:J
+                adj[k, jj, b] *= inv_piv
+            end
+            for i in 1:J                                   # eliminate column k in other rows
+                i == k && continue
+                f = A[i, k, b]
+                f == zero(T) && continue
+                for jj in k:J
+                    A[i, jj, b] -= f * A[k, jj, b]
+                end
+                for jj in 1:J
+                    adj[i, jj, b] -= f * adj[k, jj, b]
+                end
+            end
+        end
+
+        # --- 5) adj Â = det Â · Â^{-1} (bounded by Hadamard) -----------------------------
+        d = sgn * exp(log_abs)
+        for i in 1:J, jj in 1:J
+            v = adj[i, jj, b] * d
+            isfinite(v) || (ok = false)
+            adj[i, jj, b] = v
+        end
+    end
+
+    # --- 6) invalid walker (non-finite input / result) ----------------------------------
+    if !ok
+        for i in 1:J, jj in 1:J
+            adj[i, jj, b] = zero(T)
+        end
+        log_abs = zero(T)
+        sgn = zero(T)
+        grad_mask[b] = true
+    end
+    logdet[b] = log_abs
+    sgndet[b] = sgn
+end
+
+# ◆ CHANGED: dropped walkers also get a zero seed (NaN · 0 would still be NaN in minSR)
+@kernel function _kernel_gs_condition!(seed, grad_mask, κ_max)
+    b = @index(Global, Linear)                    # walker
+    T = eltype(seed)
+    drop = grad_mask[b]
+    for row in axes(seed, 1)
+        v = abs(seed[row, b])
+        (isfinite(v) && v <= κ_max) || (drop = true)
+    end
+    if drop
+        grad_mask[b] = true
+        for row in axes(seed, 1)
+            seed[row, b] = zero(T)
         end
     end
 end
 
-# Gauss–Jordan with partial pivoting; overwrites A, writes A_inv[r, j, n] and singular[n]
-@kernel function _kernel_inv_batched!(A_inv, singular, A, log_rtol)
-    n = @index(Global)
-    J = size(A, 1)
-    T = eltype(A)
+# ◆ NEW: A_b[j, r]; Â·adj first (both bounded), then the 1/det factor
+@inline function _seed_factor(n_logψ, n_sign, adj, logβ, logγ, inv_d, j, r, c, b, ::Type{T}) where {T}
+    Âjr = _sign_at(n_sign, j, c) * exp(max(n_logψ[j, c] - logβ[c] - logγ[j, b], T(-80)))
+    return (Âjr * adj[r, j, b]) * inv_d
+end
 
-    for i in 1:J, jj in 1:J                           # A_inv = I
-        A_inv[i, jj, n] = i == jj ? one(T) : zero(T)
-    end
+# ◆ CHANGED: one thread per walker (κ_b needs all R columns before any seed is touched)
+@kernel function _kernel_replica_seed!(seed, grad_mask, @Const(n_logψ), n_sign, @Const(adj),
+                                       @Const(logdet), @Const(sgndet), @Const(logβ),
+                                       @Const(logγ), B, S, κ_max)
+    b = @index(Global, Linear)
+    R, J = size(adj, 1), size(adj, 2)
+    T = eltype(seed)
+    inv_d = _inv_det(logdet, sgndet, b, T)
 
-    # edit A: log of the column scales, Σ_k log max_i |A[i,k]|  (before A is overwritten)
-    log_scale = zero(T)
-    for k in 1:J
-        cmax = zero(T)
-        for i in 1:J
-            cmax = max(cmax, abs(A[i, k, n]))
-        end
-        log_scale += log(cmax)
-    end
-    log_det = zero(T)
-
-    ok = true
-    for k in 1:J
-        p = k
-        amax = abs(A[k, k, n])                 # pivot search in column k
-        for i in (k + 1):J
-            v = abs(A[i, k, n])
-            if v > amax
-                amax = v; p = i
-            end
-        end
-        if !(amax > zero(T))
-            ok = false
-            break
-        end
-        log_det += log(amax)
-        # if amax == zero(T)                            # zero pivot: no inverse
-        #     ok = false
-        #     break
-        # end
-        if p != k                                     # row swap in both halves
-            for jj in k:J
-                tmp = A[k, jj, n]; A[k, jj, n] = A[p, jj, n]; A[p, jj, n] = tmp
-            end
-            for jj in 1:J
-                tmp = A_inv[k, jj, n]; A_inv[k, jj, n] = A_inv[p, jj, n]; A_inv[p, jj, n] = tmp
-            end
-        end
-        inv_piv = one(T) / A[k, k, n]                 # normalize pivot row
-        for jj in k:J
-            A[k, jj, n] *= inv_piv
-        end
-        for jj in 1:J
-            A_inv[k, jj, n] *= inv_piv
-        end
-        for i in 1:J                                  # eliminate column k in all other rows
-            i == k && continue
-            f = A[i, k, n]
-            f == zero(T) && continue
-            for jj in k:J
-                A[i, jj, n] -= f * A[k, jj, n]
-            end
-            for jj in 1:J
-                A_inv[i, jj, n] -= f * A_inv[k, jj, n]
+    # pass 1: decide on the FINAL seed values (invalid walkers are already in grad_mask)
+    drop = grad_mask[b]
+    if !drop
+        for r in 1:R, j in 1:J
+            c = (r - 1) * B + b
+            a = _seed_factor(n_logψ, n_sign, adj, logβ, logγ, inv_d, j, r, c, b, T)
+            for s in 1:S                                       # ◆ CHANGED: check A · prefilled seed
+                v = abs(seed[(j - 1) * S + s, c] * a)
+                (isfinite(v) && v <= κ_max) || (drop = true)
             end
         end
     end
 
-    # edit C: near-singular = |det| tiny relative to the column scales (scale-free)
-    if ok && !(log_det - log_scale > log_rtol)
-        ok = false
-    end
-    # P4 edit 2: a finished inverse with Inf/NaN entries counts as singular too
-    if ok
-        for i in 1:J, jj in 1:J
-            isfinite(A_inv[i, jj, n]) || (ok = false)
+    # pass 2: zero the whole walker, or multiply by A_b[j, r]
+    if drop
+        grad_mask[b] = true
+        for r in 1:R
+            c = (r - 1) * B + b
+            for row in 1:(J * S)
+                seed[row, c] = zero(T)
+            end
+        end
+    else
+        for r in 1:R, j in 1:J
+            c = (r - 1) * B + b
+            a = _seed_factor(n_logψ, n_sign, adj, logβ, logγ, inv_d, j, r, c, b, T)
+            for s in 1:S                                 # all rows of state j (1 or 2)
+                seed[(j - 1) * S + s, c] *= a
+            end
         end
     end
-    if !ok                                            # singular: zero inverse, safe for consumers
-        for i in 1:J, jj in 1:J
-            A_inv[i, jj, n] = zero(T)
-        end
-    end
-    singular[n] = !ok
 end
 
 # c_j = max over all columns of state j; one thread per state

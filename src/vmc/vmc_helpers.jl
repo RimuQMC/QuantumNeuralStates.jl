@@ -16,7 +16,12 @@
     VMCBuffer(ansatz, addr; K_init = nothing)
 
 This structure holds all intermediate variables of a VMC step. All buffers live on the
-device of `ansatz.model` (CPU or GPU), except `accepted` and the host scratch `median_cpu`.
+device of `ansatz.model` (CPU or GPU), except the host scratch `median_cpu`.
+
+Two masks and two weight vectors, used with and without replicas:
+* `clipped` → `weights`: energy, variance, energy matrix (E_L outliers, dead walkers).
+* `grad_mask` → `weights_grad`: gradient / minSR (invalid walkers, ill-conditioned or
+  non-finite seeds, plus everything in `clipped`).
 
 # Variables
 * `ansatz`: [`NeuralAnsatz`](@ref).
@@ -40,14 +45,16 @@ mutable struct VMCBuffer{A, VA<:AbstractVector{A},
     ham_offdiag_buf::GRF            # (K, P)  off-diagonal matrix elements
     ham_diag::BAF                   # (P,)    diagonal elements H_nn
     offsets::BAI                    # (P,)    cumulative number of off-diagonals
-    ratio_buf::GCR                  # (n,)    ρ_g = amplitude(X'_g) / amplitude(X_b), stream order
+    ratio_buf::GCR                  # (n,)    ρ (no replicas) / ρ̃ = det Â · ρ (replicas)
 
     # --- per walker: B ---------------------------------------------------------
     E_locs::BAF                     # (B,)    local energies (also rand_vals in CTMC)
     accepted::BAB                   # (B,)    acceptance decision per walker
     clipped::BAB                    # (B,)    mask for clipped configs from E_locs
+    grad_mask::BAB                  # (B,)    gradient mask (⊇ clipped after the step)  ◆ NEW
     median_cpu::Vector{Float32}     # (B,)    host scratch for the E_loc median
     weights::BAF                    # (B,)    sampler weights
+    weights_grad::BAF               # (B,)    weights for the gradient / minSR          ◆ NEW
 
     start::Bool                     # when to start E_loc calculations (after thermalisation)
 
@@ -99,8 +106,10 @@ function VMCBuffer(ansatz, addr; K_init = nothing)
     E_locs = KernelAbstractions.zeros(backend, T, B)
     accepted = KernelAbstractions.zeros(backend, Bool, B)
     clipped = KernelAbstractions.zeros(backend, Bool, B)
+    grad_mask = KernelAbstractions.zeros(backend, Bool, B)          # ◆ NEW
     median_cpu = Vector{Float32}(undef, B)
     weights = KernelAbstractions.zeros(backend, T, B)
+    weights_grad = KernelAbstractions.zeros(backend, T, B)          # ◆ NEW
 
     E_mean = KernelAbstractions.zeros(backend, T, 1)
     variance = KernelAbstractions.zeros(backend, T, 1)
@@ -118,7 +127,8 @@ function VMCBuffer(ansatz, addr; K_init = nothing)
 
     return VMCBuffer{A,VA,GRA,GRF,GC,GCR,BAI,BAF,BAB}(
                 addrs_m, addrs_offdiag_buf, vals_offdiag_buf, ham_offdiag_buf, ham_diag, offsets,
-                ratio_buf, E_locs, accepted, clipped, median_cpu, weights, start, 1, E_mean, variance)
+                ratio_buf, E_locs, accepted, clipped, grad_mask, median_cpu,      # ◆ CHANGED
+                weights, weights_grad, start, 1, E_mean, variance)                # ◆ CHANGED
 end
 
 Base.show(io::IO, ::MIME"text/plain", ::VMCBuffer) = print(io, "VMCBuffer")
@@ -126,13 +136,17 @@ Base.show(io::IO, ::MIME"text/plain", ::VMCBuffer) = print(io, "VMCBuffer")
 """
     offdiag_ratios!(rep, ratio_buf, n_logψ, n_sign, m_logψ, m_sign, offsets, total) -> ρ
 
-Amplitude ratio of every off-diagonal to its walker, in stream order (total,):
+Amplitude ratios of every off-diagonal, in stream order (total,):
 
-* without replicas: ρ_g = sign ψ(x'_g) · sign ψ(x_p) · exp(log|ψ(x'_g)| − log|ψ(x_p)|)
-* with replicas:    ρ_g = D(X_{r←x'_g}) / D(X_b) = Σ_j Ψ_b^{-1}[r, j] ψ_j(x'_g)
+* without replicas: ρ_g = ψ(x'_g) / ψ(x_p)  (true ratio)
+* ◆ CHANGED, with replicas: unnormalized ratio
+      ρ̃_g = (adj Â_b · û_g)_r = det Â_b · D(X_{r←x'_g}) / D(X_b),
+      û_j = sign ψ_j(x'_g) · exp(log|ψ_j(x'_g)| − β_p − γ_{j,b})
 
-Singular walkers have a zero inverse, so all their ratios are 0. With replicas,
-[`build_Ψ_inv!`](@ref) must run first.
+ρ̃ is the true ratio times the per-walker constant det Â_b, so it is never divided by
+det and stays finite at nodes. Proposal probabilities and the (multiplicative)
+meanfield factor are unaffected; the local energy multiplies by 1/det, the CTMC
+weights by |det|. Invalid walkers have adj = 0 → all ratios 0 → dead.
 """
 function offdiag_ratios!(::Nothing, ratio_buf, n_logψ, n_sign, m_logψ, m_sign, offsets, total::Int)
     ρ = ensure_capacity!(ratio_buf, total)
@@ -145,8 +159,8 @@ end
 function offdiag_ratios!(rep::Replicas, ratio_buf, n_logψ, n_sign, m_logψ, m_sign, offsets, total::Int)
     ρ = ensure_capacity!(ratio_buf, total)
     backend = KernelAbstractions.get_backend(ρ)
-    _kernel_ratio_replicas!(backend)(ρ, rep.Ψn_inv, m_logψ, m_sign, offsets, rep.B;
-                                     ndrange = rep.R * rep.B)
+    _kernel_ratio_replicas!(backend)(ρ, rep.Ψn_adj, rep.logβ, rep.logγ, m_logψ, m_sign,   # ◆ CHANGED
+                                     offsets, rep.B; ndrange = rep.R * rep.B)
     return view(ρ, 1:total)
 end
 
@@ -161,19 +175,20 @@ end
     end
 end
 
-# one thread per parent p = replica r of walker b: (Ψ_b^{-1} u_g)_r
-@kernel function _kernel_ratio_replicas!(ρ, @Const(Ψn_inv), @Const(m_logψ), m_sign,
-                                         @Const(offsets), B)
+# ◆ CHANGED: one thread per parent p = replica r of walker b: ρ̃_g = (adj Â_b · û_g)_r
+@kernel function _kernel_ratio_replicas!(ρ, @Const(adj), @Const(logβ), @Const(logγ),
+                                         @Const(m_logψ), m_sign, @Const(offsets), B)
     p = @index(Global, Linear)
-    J = size(Ψn_inv, 2)                        # Ψn_inv is (R, J, B)
+    J = size(adj, 2)                           # adj is (R, J, B)
     T = eltype(ρ)
     r = (p - 1) ÷ B + 1
     b = (p - 1) % B + 1
+    β = logβ[p]                                # ◆ NEW: shift of the column being replaced
     for g in (_column_start(offsets, p) + 1):Int(offsets[p])
         total = zero(T)
         for j in 1:J
-            total += Ψn_inv[r, j, b] * _sign_at(m_sign, j, g) *
-                     exp(clamp(m_logψ[j, g], T(-80), T(80)))
+            total += adj[r, j, b] * _sign_at(m_sign, j, g) *
+                     exp(clamp(m_logψ[j, g] - β - logγ[j, b], T(-80), T(60)))   # ◆ CHANGED
         end
         ρ[g] = total
     end
@@ -196,7 +211,9 @@ ordinary CTMC proposal ∝ |ψ(x')/ψ(x)|.
 * `rand_vals`: (B,) overwritten with uniforms (E_locs can be reused).
 
 ## Note
-A walker with Σ|ρ| = 0 keeps its tuple; [`get_ctmc_weights!`](@ref) reports it.
+* a dead walker (Σ|ρ| = 0: no possible move, rank ≤ J−2 or invalid) escapes with
+a uniformly chosen move. Its weight is 0 anyway, and in an exact CTMC such a state
+would be left immediately. Without this, dead walkers are absorbing.
 """
 function ctmc_state_proposal!(ansatz, addrs_m, addrs_n, addrs_m_all, offsets, ρ, rand_vals)
     R, B = ansatz.R, ansatz.B
@@ -249,55 +266,28 @@ end
             found && break
         end
         addrs_m[p_sel] = addrs_m_all[k_sel, p_sel]
+    else                                        # ◆ NEW: escape branch for dead walkers
+        n_tot = 0
+        for r in 1:R
+            p = (r - 1) * B + b
+            n_tot += Int(offsets[p]) - _column_start(offsets, p)
+        end
+        if n_tot > 0
+            t = min(n_tot, floor(Int, rand_vals[b] * n_tot) + 1)
+            for r in 1:R
+                p = (r - 1) * B + b
+                start = _column_start(offsets, p)
+                n_p = Int(offsets[p]) - start
+                if t <= n_p
+                    addrs_m[p] = addrs_m_all[t, p]
+                    break
+                end
+                t -= n_p
+            end
+        end
     end
 end
 
-# @kernel function _ctmc_proposal_kernel!(addrs_m, @Const(addrs_n), @Const(addrs_m_all),
-#                                         @Const(offsets), @Const(ρ), @Const(rand_vals), B, R)
-#     b = @index(Global, Linear)
-#     T = eltype(ρ)
-#
-#     # 0) unchosen replicas stay as old address
-#     for r in 1:R
-#         p = (r - 1) * B + b
-#         addrs_m[p] = addrs_n[p]
-#     end
-#
-#     # 1) total rate Γ_b = Σ |ρ_g| over the R segments of walker b
-#     tot = zero(T)
-#     for r in 1:R
-#         p = (r - 1) * B + b
-#         for g in (_column_start(offsets, p) + 1):Int(offsets[p])
-#             tot += abs(ρ[g])
-#         end
-#     end
-#
-#     if tot > zero(T)                           # at least one possible move (false for NaN)
-#         # 2) inverse CDF across the R segments
-#         target = rand_vals[b] * tot
-#         cumul  = zero(T)
-#         found  = false
-#         p_sel  = 0
-#         k_sel  = 0
-#         for r in 1:R
-#             p = (r - 1) * B + b
-#             start = _column_start(offsets, p)
-#             for g in (start + 1):Int(offsets[p])
-#                 w = abs(ρ[g])
-#                 w > zero(T) || continue        # skip zero-rate moves (collisions)
-#                 p_sel = p
-#                 k_sel = g - start              # last positive = rounding fallback
-#                 cumul += w
-#                 if cumul >= target
-#                     found = true
-#                     break                      # exits g-loop
-#                 end
-#             end
-#             found && break                     # exits r-loop
-#         end
-#         addrs_m[p_sel] = addrs_m_all[k_sel, p_sel]   # replace only the chosen replica
-#     end
-# end
 
 """
     metropolis_state_proposal!(addrs_m, addrs_m_all, offsets, rand_vals)
@@ -376,76 +366,63 @@ function update_addresses!(ansatz, addrs_n, addrs_m, accepted)
 end
 
 """
-    get_ctmc_weights!(ansatz, weights, ρ, offsets) -> weights
+    get_ctmc_weights!(ansatz, weights, ρ, offsets, addrs, addrs_m_all, mask) -> weights
 
-CTMC holding-time weights per walker,
+CTMC holding-time weights for the energy,
 
-```math
-w_b \\propto \\frac{1}{\\Gamma_b}, \\qquad \\Gamma_b = \\sum_g |\\rho_g| ,
-```
+    ◆ CHANGED:  w_b ∝ |det Â_b| / Γ̃_b,   Γ̃_b = Σ_g |ρ̃_g|  (all R segments, collisions excluded),
 
-summed over all R replica segments of walker b, normalized to `Σ_b w_b = 1`.
-`weights` (B,) first holds Γ_b, then the weights.
-
-## Note
-Γ_b = 0 (no possible move, or a singular walker) or NaN raises an error.
+which equals 1/Γ_b with the true ratios, but det is only multiplied, never divided:
+at a node w_b → 0 smoothly instead of the walker becoming dead. Without replicas
+|det| = 1 and this is the usual 1/Γ_b. Walkers with Γ̃_b = 0 / NaN / Inf (dead) are
+added to `mask`; all masked walkers get weight 0. Normalized to Σ_b w_b = 1.
 """
-# function get_ctmc_weights!(ansatz, weights, ρ, offsets, addrs)
-#     R, B = ansatz.R, ansatz.B
-#     backend = KernelAbstractions.get_backend(weights)
-#     _ctmc_rates_kernel!(backend)(weights, ρ, offsets, B, R; ndrange = B)
-
-function get_ctmc_weights!(ansatz, weights, ρ, offsets, addrs, addrs_m_all, mask)   # P1: + addrs_m_all
+function get_ctmc_weights!(ansatz, weights, ρ, offsets, addrs, addrs_m_all, mask)
     R, B = ansatz.R, ansatz.B
+    logdet, _ = _det_args(ansatz.replicas)                                    # ◆ NEW
     backend = KernelAbstractions.get_backend(weights)
-    _ctmc_rates_kernel!(backend)(weights, mask, ρ, offsets, addrs, addrs_m_all, B, R; ndrange = B)  # P1
-
-    # Γmin = minimum(weights)
-    # (isfinite(Γmin) && Γmin > 0) ||
-    #     error("CTMC: a walker has Γ_tot = 0 (no possible move, or singular Ψ) or NaN rates; " *
-    #           "check truncation mask / initial replicas")
-    weights .= inv.(weights)          # dead walkers become Inf / NaN here ...
-    mask_weights!(weights, mask)      # ... and are set to 0 here, then normalized
-
-    if !isfinite(sum(weights))        # every walker masked: nothing to normalize
-        error("CTMC: no usable walker (all masked or dead)")
-    end
-
+    _ctmc_rates_kernel!(backend)(weights, mask, ρ, offsets, addrs, addrs_m_all, logdet, B, R;
+                                 ndrange = B)                                  # ◆ CHANGED
+    # ◆ REMOVED: weights .= inv.(weights)  (the kernel writes the weights directly)
+    mask_weights!(weights, mask)                    # masked → 0, then normalized
+    isfinite(sum(weights)) || error("CTMC: no usable walker (all masked, dead or w = 0)")
     return weights
 end
 
-# @kernel function _ctmc_rates_kernel!(Γ, @Const(ρ), @Const(offsets), B, R)
-#     b = @index(Global, Linear)
-#     T = eltype(ρ)
-#     tot = zero(T)
-#     for r in 1:R
-#         p = (r - 1) * B + b
-#         for g in (_column_start(offsets, p) + 1):Int(offsets[p])
-#             tot += abs(ρ[g])
-#         end
-#     end
-#     Γ[b] = tot
-# end
-
-@kernel function _ctmc_rates_kernel!(Γ, mask, @Const(ρ), @Const(offsets),
-                                     @Const(addrs_n), @Const(addrs_m_all), B, R)   # P1: + addresses
+# ◆ CHANGED: writes the (unnormalized) weight |det Â_b| / Γ̃_b instead of the rate Γ_b
+@kernel function _ctmc_rates_kernel!(w, mask, @Const(ρ), @Const(offsets),
+                                     @Const(addrs_n), @Const(addrs_m_all), logdet, B, R)
     b = @index(Global, Linear)
-    T = eltype(Γ)
+    T = eltype(w)
     tot = zero(T)
     for r in 1:R
         p = (r - 1) * B + b
-        start = _column_start(offsets, p)                                         # P1: needed for k
+        start = _column_start(offsets, p)
         for g in (start + 1):Int(offsets[p])
-            tot += _move_rate(ρ, g, g - start, p, b, r, addrs_n, addrs_m_all, B, R)  # P1
+            tot += _move_rate(ρ, g, g - start, p, b, r, addrs_n, addrs_m_all, B, R)
         end
     end
-    Γ[b] = tot
 
-    # P8: a walker with no usable move (Γ = 0, NaN or Inf) is dead → mask it
-    healthy = isfinite(tot) && (tot > zero(T))
-    if !healthy
+    if isfinite(tot) && tot > zero(T)
+        w[b] = _abs_det(logdet, b, T) / tot         # ◆ NEW: |det Â_b| / Γ̃_b (1/Γ without replicas)
+    else                                            # dead → masked, escapes in the proposal
+        w[b] = zero(T)
         mask[b] = true
     end
+end
+
+"""
+    grad_weights!(weights_grad, weights, grad_mask) -> weights_grad          ◆ NEW
+
+Weights for the gradient / minSR: the energy weights with the gradient mask applied on
+top, renormalized to Σ = 1. Used with and without replicas.
+"""
+function grad_weights!(weights_grad, weights, grad_mask)
+    weights_grad .= ifelse.(grad_mask, zero(eltype(weights_grad)), weights)
+    s = sum(weights_grad)
+    (isfinite(s) && s > 0) || error("CTMC: no usable walker for the gradient")
+    weights_grad ./= s
+    return weights_grad
 end
 
 # P1: rate of move g (row k of parent p = replica r of walker b).

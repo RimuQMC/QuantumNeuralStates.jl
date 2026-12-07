@@ -60,7 +60,7 @@ function run_training_loop(H, ansatz, addr, phases::Vector{TrainingPhase};
                            occfile::String = "occupation.png", occplot::Bool=false,
                            markovfile::String = "MarkovChain.txt" , markov::Bool = false)
 
-    @info "Hilbert space dimension: $(@sprintf("%.3e", dimension(H)))"
+    @info "Hilbert space dimension: $(@sprintf("%.3e", BigFloat(dimension(H))))"
 
     # --- initialise addresses ---------------------------------------
     addrs = if isfile(loadfile) && load

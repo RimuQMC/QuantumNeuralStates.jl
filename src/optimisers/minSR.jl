@@ -158,7 +158,7 @@ and all CG quantities are `O(1)`. The solution is mapped back as `Δθ = (‖b�
 * `ok`: `false` if `s`, `‖b‖` or the CG solve is invalid; the [`minSR`](@ref) must skip the step.
 """
 function compute_minSR_cg!(E_mean, variance, jacobian_buf, vmc_buf, minSR_buf,
-                           ansatz, mode, λ::Float32, weights, J)
+                           ansatz, mode, λ::Float32, weights_grad, J)
 
     N = ansatz.B
     # J                             # (p, N)
@@ -170,17 +170,15 @@ function compute_minSR_cg!(E_mean, variance, jacobian_buf, vmc_buf, minSR_buf,
     g = view(vmc_buf.ham_diag, 1:N) # (N,) loss vector b
 
     # --- centre & weight -------------------------------------------------------
-    mul!(O_mean, J, weights)            # Ō = Σ_b w_b J[:, b]
-    weights .= sqrt.(weights)           # w ← √w
-    apply_loss!(g, E_locs, weights, E_mean, variance, mode)   # b = √w (E_loc − Ē)
+    mul!(O_mean, J, weights_grad)       # Ō = Σ_b w_b J[:, b]
+    weights_grad .= sqrt.(weights_grad) # w ← √w
+    apply_loss!(g, E_locs, weights_grad, E_mean, variance, mode)   # b = √w (E_loc − Ē)
     J .-= O_mean
-    J .*= reshape(weights, 1, :)        # J̄[:, b] = √w_b (O_b − Ō)
-    cn = sqrt.(vec(sum(abs2, J; dims = 1)))         # ‖Ō_b‖ per walker (device)
-    c  = Array(cn)
-    # println("col norm: median = $(median(c)),  99% = $(quantile(c, 0.99)),  max = $(maximum(c))")
+    J .*= reshape(weights_grad, 1, :)   # J̄[:, b] = √w_b (O_b − Ō)
 
     # --- rescale: mean eigenvalue of J̄ᵀJ̄ → 1 -----------------------------------
-    s = dot(J, J) / N                   # tr(J̄ᵀJ̄)/N
+    N_eff = max(N - Int(sum(vmc_buf.grad_mask)), 1)
+    s = dot(J, J) / N_eff               # tr(J̄ᵀJ̄)/N
     if !(isfinite(s) && s > 0f0)
         @warn "compute_minSR_cg!: Jacobian scale s = tr(J̄ᵀJ̄)/N = $s invalid — skipping update"
         return Δθ, 0f0, false
@@ -197,14 +195,14 @@ function compute_minSR_cg!(E_mean, variance, jacobian_buf, vmc_buf, minSR_buf,
     g ./= bn                            # b' = b/‖b‖
 
     # --- solve (K' + λI) x' = b'   (λ relative to mean eigenvalue) --------------
-    ok, iters, relres = cg_solve!(weights, J, λ, g, p_cg, Ap, Δθ)   # result saved in weights, Δθ is tmp
+    ok, iters, relres = cg_solve!(weights_grad, J, λ, g, p_cg, Ap, Δθ)   # result saved in weights, Δθ is tmp
     if !ok
         @warn "compute_minSR_cg!: CG breakdown (iters = $iters, relres = $relres) — skipping update"
         return Δθ, sq, false
     end
 
     # --- map back:  Δθ = J̄ x = (‖b‖/√s) J' x' -----------------------------------
-    mul!(Δθ, J, weights, bn / sq, 0f0)
+    mul!(Δθ, J, weights_grad, bn / sq, 0f0)
     return Δθ, sq, true
 end
 
@@ -270,7 +268,7 @@ function minSR(jacobian_buf, vmc_buf, minSR_buf, H, ansatz, addrs_n;
                vmc = :metropolis, burnin = 100, mode = :energy,
                λ::Float32 = 1f-3, η::Float32 = 1f-3, max_norm::Float32 = 1f3)
 
-    E_mean, variance, last_addr, acceptance, weights, J, eig_energies =
+    E_mean, variance, last_addr, acceptance, weights, weights_grad, J, eig_energies =
         vmc_energy(H, ansatz, addrs_n, vmc_buf, jacobian_buf;
                    vmc_sampler=vmc, burnin=burnin, mode=mode)
 
@@ -281,7 +279,7 @@ function minSR(jacobian_buf, vmc_buf, minSR_buf, H, ansatz, addrs_n;
     # --- natural-gradient direction -------------------------------------------
     # after this call: jacobian_buf.J holds J' = J̄/√s,  sq = √s
     Δθ, sq, ok = compute_minSR_cg!(E_mean, variance, jacobian_buf, vmc_buf, minSR_buf,
-                                   ansatz, mode, λ, weights, J)
+                                   ansatz, mode, λ, weights_grad, J)
     if !ok
         @warn "minSR: computation of update failed — skipping update"
         return E_mean, variance, last_addr, acceptance, 0f0
