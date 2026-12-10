@@ -70,13 +70,16 @@ function Dense(channels::Pair{Int,Int}, act::Function;
     return Dense{T,M,V,F,G,B,Nothing,LN}(W, b, act, act_d, a, z, nothing, Layer_Norm)
 end
 # multi-activation constructor (R=NTuple{N,UnitRange})
-function Dense(channels::Pair{Int,Int}, acts::NTuple{N,Function};
-               batch::Int=1, device::Function=identity, layer_norm=false, init_scale::Real=1) where N
+function Dense(channels::Pair{Int,Int}, acts::Tuple{Vararg{Function}};
+               batch::Int=1, device::Function=identity, layer_norm=false, init_scale::Real=1)
     in, out = channels.first, channels.second
     T = Float32
+    acts = expand_activations(acts, out)                            
+    N = length(acts)                                        
     std = _init_std(T, in, out, acts)     # see note below re: He/Glorot dispatch
     W = device(randn(T, out, in) .* std .* T(init_scale))
-    b = device(zeros(T, out))
+    b = device(T[_init_bias(T, act) for act in acts])       # tanh rows start at 1
+    # b = device(zeros(T, out))
     a = device(zeros(T, out, batch))
     z = device(zeros(T, out, batch))
 

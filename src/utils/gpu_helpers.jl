@@ -100,4 +100,3 @@ function ensure_capacity!(buf::GPUGrowRowBuffer{T}, total::Int) where {T}
     end
     return buf.data
 end
-

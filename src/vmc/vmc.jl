@@ -7,22 +7,22 @@ See also [`ctmc_sample!`](@ref) and [`metropolis_sample!`](@ref).
 function vmc_sample!(vmc_sampler::Symbol, vmc_buf, jacobian_buf, ham, addrs_n, ansatz; 
                     eclamp::Bool=true)
     if vmc_sampler === :metropolis
-        new_addrs, E_locs, weights, grads_n, acceptance = 
+        new_addrs, E_locs, weights, weights_grad, grads_n, acceptance = 
             metropolis_sample!(vmc_buf, jacobian_buf, ham, addrs_n, ansatz; eclamp=eclamp)
     elseif vmc_sampler === :ctmc
-        new_addrs, E_locs, weights, grads_n, acceptance = 
+        new_addrs, E_locs, weights, weights_grad, grads_n, acceptance = 
             ctmc_sample!(vmc_buf, jacobian_buf, ham, addrs_n, ansatz; eclamp=eclamp)
     else
         throw(ArgumentError("invalid vmc_sampler :$vmc_sampler, choose :metropolis or :ctmc"))
     end
 
-    return new_addrs, E_locs, weights, grads_n, acceptance
+    return new_addrs, E_locs, weights, weights_grad, grads_n, acceptance
 end     
 
 
 """
     vmc_energy(H, ansatz, addrs_n, vmc_buf, jacobian_buf; kwargs...)
-        -> E_mean, variance, addrs_n, acceptance, weights
+        -> E_mean, variance, addrs_n, acceptance, weights, weights_grad, grads_n, eigen_energies
 
 Estimate the variational energy ``\\langle H \\rangle_\\psi`` with Variational Monte Carlo (VMC).
 
@@ -51,20 +51,26 @@ and variance. Type of sampling is decided in [`vmc_sample!`](@ref).
 * `addrs_n`: final walker positions (the same array as the input `addrs_n`).
 * `acceptance`: fraction of walkers that moved in the last step, in `[0, 1]`.
   For Metropolis this is the acceptance rate. For lazy CTMC it is about `0.75`.
-* `weights`: `(B,)` per-sample weights used in the averages.
+* `weights`: `(B,)` energy weights used for `E_mean`, `variance` and the energy matrix.
+* `weights_grad`: `(B,)` gradient weights (gradient mask applied), to be used in minSR.
+* `grads_n`: `(p, B)` per-sample gradients ``O_b``.
+* `eigen_energies`: individual energies ``E_0 \\le E_1 \\le \\dots`` from
+  [`diagonalize_energies!`](@ref); `nothing` without replicas.
 
 # Notes
 * **Thermalisation:** during the `burnin` steps only the walkers move. Local energies
   and gradients are not computed, which keeps burn-in cheap.
 * **Weights:** Metropolis weights are uniform (`1/B`). CTMC weights are residence times,
-  see [`get_ctmc_weights!`](@ref).
+  see [`get_ctmc_weights!`](@ref). `weights` and `weights_grad` differ only by the
+  gradient mask.
 * **Sanity checks:** an error is thrown if the local energies or gradients contain
   `NaN`/`Inf`.
 
 # Example
 ```julia
-E, var, addrs, acc, w = vmc_energy(H, ansatz, addrs_n, vmc_buf, jac_buf;
-                                   vmc_sampler=:ctmc, burnin=50, eclamp=true)
+E, var, addrs, acc, w, w_grad, grads, eigs =
+    vmc_energy(H, ansatz, addrs_n, vmc_buf, jac_buf;
+               vmc_sampler=:ctmc, burnin=50, eclamp=true)
 ```
 """
 function vmc_energy(H, ansatz, addrs_n, vmc_buf, jacobian_buf;
@@ -75,7 +81,7 @@ function vmc_energy(H, ansatz, addrs_n, vmc_buf, jacobian_buf;
     count = 0
     while !vmc_buf.start
         count += 1
-        new_addrs, E_locs, weights, grads_n, acceptance = 
+        new_addrs, _, _, _, _, _ = 
                     vmc_sample!(vmc_sampler, vmc_buf, jacobian_buf, H, addrs_n, ansatz; 
                                 eclamp=eclamp)
         addrs_n = new_addrs
@@ -85,7 +91,7 @@ function vmc_energy(H, ansatz, addrs_n, vmc_buf, jacobian_buf;
     end
 
     # after termalisation I just compute vmc every call (batched)
-    new_addrs, E_locs, weights, grads_n, acceptance = 
+    new_addrs, E_locs, weights, weights_grad, grads_n, acceptance = 
                     vmc_sample!(vmc_sampler, vmc_buf, jacobian_buf, H, addrs_n, ansatz;
                                eclamp=eclamp)
     addrs_n = new_addrs
@@ -96,9 +102,10 @@ function vmc_energy(H, ansatz, addrs_n, vmc_buf, jacobian_buf;
         error("E_locs contain NaN/Inf: extrema = $(extrema(E_locs))")
 
 
-    E_mean, variance = local_energy_stats!(vmc_buf, E_locs, weights, ansatz.model.batch)
+    E_mean, variance = local_energy_stats!(vmc_buf, E_locs, weights, ansatz.B)
+    eigen_energies = diagonalize_energies!(ansatz)
 
-    return E_mean, variance, addrs_n, acceptance, weights
+    return E_mean, variance, addrs_n, acceptance, weights, weights_grad, grads_n, eigen_energies
 end
 
 """

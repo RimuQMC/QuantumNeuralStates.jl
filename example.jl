@@ -15,36 +15,41 @@ device = select_device()
 # -------------------------------------------------------------------
 # Quantum System
 # -------------------------------------------------------------------
-N = 10 # phonon cutoff per site
-M = 11 # number of sites
-addr = BoseFS{missing, M}() # Rimu
-H = FroehlichPolaron{Float32}(addr; D = 1, alpha = 2, l = 5, mode_cutoff=N) # Rimu
+N = 255 # number of particles
+# M = 10 # number of sites
+# addr = near_uniform(BoseFS{N,M}) # Rimu
+# H = HubbardReal1D{Float32}(addr; u=0.1) # Rimu
+M = 15*15 # number of sites
+addr = BoseFS{missing, M}()                                  # phonon vacuum, variable phonon number
+H    = FroehlichPolaron{Float32}(addr; D = 2, alpha = 3, l = 5, mode_cutoff=N)
 
 # -------------------------------------------------------------------
 # NN Model
 # -------------------------------------------------------------------
-batch = 1024
+replic = 3
+batch  = 1024*replic
 act = relu
 pad = Zeros()
-input = OccupationEncoding((11,), H; device=device)
+input = OccupationEncoding((15,15), H; device=device)
 model = Chain(input,
-              # FCNN example
-              Dense(nsites(input)*nchannels(input)=>32, act; batch=batch, device=device), 
-              Dense(32=>32, act; batch=batch, device=device), 
-              Dense(32=>32, act; batch=batch, device=device), 
-              Dense(32=>1, identity; batch=batch, device=device); 
+              Dense(nsites(input)*nchannels(input)=>100, tanh; batch=batch, device=device, layer_norm=true), 
+              Dense(100=>100, tanh; batch=batch, device=device, layer_norm=true), 
+              Dense(100=>100, tanh; batch=batch, device=device, layer_norm=true), 
+              # Dense(50=>50, tanh; batch=batch, device=device, layer_norm=true), 
+              Dense(100=>100, tanh; batch=batch, device=device, layer_norm=true), 
+              Dense(100=>2*replic, (identity, tanh); batch=batch, device=device, init_scale=1);
+              # Dense(500=>1, identity; batch=batch, device=device); 
 
-              # CNN example
               # Conv((3,3), nchannels(input)=>32, act; batch=batch, device=device, pad=pad),
-              # Conv((3,3), 32=>32, act; batch=batch, device=device, pad=pad),
+              # # Conv((3,3), 32=>32, act; batch=batch, device=device, pad=pad),
               # Conv((3,3), 32=>32, act; batch=batch, device=device, pad=pad),
               # Conv((3,3), 32=>1, identity; batch=batch, device=device, pad=pad),
               # Pool(:sum; device=device),
               # Dense(1=>1, identity; batch=batch, device=device, init_scale=0.1);
-
               batch=batch, device=device)
 
-ansatz = NeuralAnsatz(LogPsi(), H, model, batch) # NN ansatz for wave-function
+ansatz = NeuralAnsatz(LogPsiSignTanh(), H, model; 
+                      input_scale_func=identity, mean_field=true, replicas=replic)
 
 # -------------------------------------------------------------------
 # ALL TRAINING VARIABLES
@@ -52,40 +57,39 @@ ansatz = NeuralAnsatz(LogPsi(), H, model, batch) # NN ansatz for wave-function
 phases = [
     TrainingPhase(
         mode       = :energy,
-        optimiser  = :adam,
-        vmc_sampler= :metropolis,
-        stop       = StopBuffer(var_thr=1000),
-        η          = 0.001f0,
-        skip       = [(1, 50)],  # (epoch, B) → burnin B
-        block_size = 10, 
-        block_min  = 6, 
-        patience   = 3,
-        max_epochs = 500,
-    ),
-    TrainingPhase(
-        mode       = :energy,
         optimiser  = :minSR,
         vmc_sampler= :ctmc,
-        stop       = StopBuffer(var_thr=0.5),
-        η          = 0.01f0,
+        stop       = StopBuffer(var_thr=0.001),
+        η          = 0.001f0,
+        λ          = 0.001f0,
+        # d_loose    = 1f-1,
         skip       = [(1, 20)],  # (epoch, B) → burnin B
-        η_decrease = [(1, 0.1)], # (var_thr, factor), if var < thr → η *= factor
+        # skip       = [(1, 20)],  # (epoch, B) → burnin B
+        # truncation = 3*3,
         block_size = 10, 
         block_min  = 6, 
         patience   = 3,
-        max_epochs = 300,
+        max_epochs = 50,
     ),
 ]
 
 # filename where learned weights (and inputs) will be stored AND if I want to load saved weights (and inputs)
-SAVEFILE = "./weights/example.txt"
-SAVE_WEIGHTS = true
-LOADFILE = ""
-LOAD_WEIGHTS = false
+# SAVEFILE = "./test_replicas/weights/test_replicas4mf_alpha10_1.txt"
+# SAVE_WEIGHTS = true
+# LOADFILE = "./test_replicas/weights/test_replicas4mf_alpha10_1.txt"
+# LOAD_WEIGHTS = false
+# MARKOVFILE = "MarkovChain.txt" # saving Markov Chain
+# SAVE_MARKOV = false
+# OCCFILE = "./test_replicas/fig/example_walker_distro_alpha10_1.pdf" # saving plot of final walker distribution
+# OCC_PLOT = true
+SAVEFILE = "./test_replicas/weights/Froehlich_2D_225_alpha3_l5_3_test.txt"
+SAVE_WEIGHTS = false
+LOADFILE = "./test_replicas/weights/Froehlich_2D_225_alpha3_l5_3.txt"
+LOAD_WEIGHTS = true
 MARKOVFILE = "MarkovChain.txt" # saving Markov Chain
 SAVE_MARKOV = false
-OCCFILE = "./fig/example_walker_distro.pdf" # saving plot of final walker distribution
-OCC_PLOT = true
+OCCFILE = "./test_replicas/fig/Froehlich_2D_225_alpha3_l5_3.pdf" # saving plot of final walker distribution
+OCC_PLOT = false
 
 # --------------------------------------------------------------------------------------------------------------------------------------
 # TRAINING LOOP

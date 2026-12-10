@@ -51,6 +51,26 @@ _init_std(T, in, out, act::Function) =
 _init_std(T, in, out, ::Tuple) = T(sqrt(2.0/(in+out))) 
 
 """
+    expand_activations(acts, out) -> Tuple
+
+Repeat the activation pattern `acts` cyclically until it covers `out` outputs:
+row `i` gets `acts[mod1(i, length(acts))]`. `out` must be a multiple of
+`length(acts)`; if the lengths already match, `acts` is returned unchanged.
+
+# Example
+    expand_activations((identity, tanh), 6)
+    # (identity, tanh, identity, tanh, identity, tanh)
+"""
+function expand_activations(acts::Tuple, out::Int)
+    N = length(acts)
+    N > 0 || throw(ArgumentError("expand_activations: empty activation tuple"))
+    N == out && return acts
+    out % N == 0 || throw(ArgumentError(
+        "expand_activations: $out outputs is not a multiple of the pattern length $N"))
+    return ntuple(i -> acts[mod1(i, N)], out)
+end
+
+"""
     _lookup_deriv(act)
 
 This function is doing dictionary look up for corresponding derivative functions.
@@ -121,4 +141,7 @@ mutable struct MultiForwardLayer{A<:AbstractArray,L}
     end
 end
             
-
+# initial bias per output row, chosen by its activation
+_init_bias(::Type{T}, act) where {T} = zero(T)                    # identity, relu, … → 0
+_init_bias(::Type{T}, ::typeof(tanh)) where {T} = one(T)          # tanh → 1 (node-free start)
+_init_bias(::Type{T}, ::typeof(tanh_fast)) where {T} = one(T)

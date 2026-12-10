@@ -161,8 +161,8 @@ end
 """
     final_elocs_statistics!(vmc_sampler, vmc_buf, jac_buf, H, addrs, ansatz;
                             n_iter=100, n_skip=5, burnin=50,
-                            plot_occ=true, occ_file="occupation.png")
-        -> res, N_all, counts, n_mode
+                            plot_occ=true, occ_file="occupation.pdf")
+        -> res, N_all, counts, n_mode, res_states
 
 Estimate the variational energy of the trained [`NeuralAnsatz`](@ref) with an error bar,
 and record the occupation statistics of the sampled walkers.
@@ -180,6 +180,16 @@ and the time series ``E_t`` is analysed with `Rimu.blocking_analysis`, which acc
 the autocorrelation between measurements. In total `n_iter * B` local energies are used.
 
 Local energies are **never clipped** here (`eclamp=false`), so the estimate is unbiased.
+
+# Individual states (replicas only)
+1. **Per measurement:** the single-step energy matrix ``\\bar E_t`` is diagonalized with
+   [`diagonalize_energies!`](@ref); the time series of each eigenvalue is
+   analysed with `Rimu.blocking_analysis` → `res_states`.
+2. **Averaged:** the matrices are averaged over all measurements,
+   ``\\langle\\bar E\\rangle = \\frac{1}{n_{\\mathrm{iter}}}\\sum_t \\bar E_t``, and diagonalized
+   once. The resulting transformation is left in `ansatz.replicas.U` and is
+   the one to save with [`save_master`](@ref); averaging the matrix gives a statistically more
+   accurate `U` than any single measurement.
 
 # Arguments
 * `vmc_sampler`: sampler type, `:metropolis` or `:ctmc`, see [`vmc_sample!`](@ref).
@@ -199,10 +209,12 @@ Local energies are **never clipped** here (`eclamp=false`), so the estimate is u
 * `occ_file`: file name for the occupation plots (default `"occupation.pdf"`).
 
 # Returns
-* `res`: result of `Rimu.blocking_analysis`, with the mean energy and its error estimate.
+* `res`: result of `Rimu.blocking_analysis` of ``E_t``, with the mean energy and its error.
 * `N_all`: total occupation `N` of every measured walker sample (`n_iter * B` entries).
 * `counts`: `Dict{Int, Int}` with the number of walker samples for each total occupation `N`.
 * `n_mode`: `(M,)` average occupation of each mode over all walker samples.
+* `res_states`: blocking results of the individual energies ``E_j`` (`nothing` without
+  replicas).
 
 # Notes
 * The error bar from the blocking analysis is the reliable one. The `E_err` printed during
@@ -220,6 +232,8 @@ function final_elocs_statistics!(vmc_sampler, vmc_buf, jac_buf, H, addrs, ansatz
                                  plot_occ = true, occ_file = "occupation.pdf")
     ansatz.neuron_statistics = false
     ansatz.jacobian_statistics = false
+    J = ansatz.R
+    rep = ansatz.replicas
 
     # re-equilibrate after the last parameter update
     vmc_buf.start = false
@@ -228,6 +242,8 @@ function final_elocs_statistics!(vmc_sampler, vmc_buf, jac_buf, H, addrs, ansatz
     end
 
     E_t = Vector{Float64}(undef, n_iter)    # time series of weighted batch means
+    E_jt = J > 1 ? Matrix{Float64}(undef, J, n_iter) : nothing    # per-state energies
+    E_acc = J > 1 ? zeros(Float64, J, J) : nothing                # Σ_t Ē_t (host)
     M = num_modes(first(Array(addrs)))
     N_all = Int[]                           # raw total occupation of every walker sample
     n_mode = zeros(Float64, M)              # summed occupation per mode
@@ -257,13 +273,32 @@ function final_elocs_statistics!(vmc_sampler, vmc_buf, jac_buf, H, addrs, ansatz
 
         e = Float64.(Array(E_locs))
         w = Float64.(Array(weights))
-        E_t[t] = sum(w .* e)    # weights already normalized
+        E_t[t] = sum(w .* e)                                       # weights already normalized
+
+        if J > 1
+            E_acc .+= Array(rep.E_mat)
+            E_jt[:, t] .= diagonalize_energies!(ansatz)            # E_0, E_1, … of this measurement
+        end
     end
     n_mode ./= length(N_all)                    # average over all walker samples
 
     res = Rimu.blocking_analysis(E_t)
-    println("\nFinal VMC estimate: $n_iter measurements × $(ansatz.model.batch) walkers, every $n_skip steps")
+    println("\nFinal VMC estimate: $n_iter measurements × $(ansatz.B) walkers, every $n_skip steps")
     println(res)
+
+    # per-replica energies
+    res_states = nothing
+    if J > 1
+        res_states = [Rimu.blocking_analysis(E_jt[j, :]) for j in 1:J]
+        println("\nIndividual states:")
+        for j in 1:J
+            println("  E_$(j - 1): ", res_states[j])
+        end
+
+        # averaged energy matrix → final energies and U (left in rep.U for saving)
+        copyto!(rep.E_mat, eltype(rep.E_mat).(E_acc ./ n_iter))
+        E_final = diagonalize_energies!(ansatz)     
+    end
 
     # raw counts per total occupation N
     counts = Dict{Int, Int}()
@@ -277,19 +312,23 @@ function final_elocs_statistics!(vmc_sampler, vmc_buf, jac_buf, H, addrs, ansatz
     println("per mode: largest average = $(n_mode[k_max]) in mode $k_max,  ",
             "smallest = $(minimum(n_mode))")
 
+    # display in terminal before plotting (for sure if plotting goes wrong)
+    flush(stdout)
+    flush(stderr)
+
     if plot_occ
         p1 = bar(N_vals, [counts[N] for N in N_vals]; yscale = :log10, label = "",
                  xlabel = "total occupation N", ylabel = "walker samples",
                  title = "total occupation ($(length(N_all)) samples)")
         p2 = bar(1:M, n_mode; label = "",
                  xlabel = "mode k", ylabel = "average occupation ⟨n_k⟩",
-                 title = "average occupation per mode", xticks = 1:M)
+                 title = "average occupation per mode")#, xticks = 1:M)
         p = plot(p1, p2; layout = (2, 1), size = (750, 700))
         savefig(p, occ_file)
         println("occupation plots saved to $occ_file")
     end
 
-    return res, N_all, counts, n_mode
+    return res, N_all, counts, n_mode, res_states
 end
 
 """
@@ -420,12 +459,17 @@ for example to avoid overflow in `exp(logψ)`.
 - The new value of `ansatz.logψ_centering`.
 """
 function set_centering!(ansatz; first=false)
-    if first # initialization phase / loading weights
-        addr = starting_address(ansatz.hamiltonian)
-        out = compute_logψ(ansatz, addr)
-    else # training loop - centering set from last input saved in NN model::Chain
-        out = ansatz.model(ansatz.model.x)
+    out = if first      # initialization phase / loading weights
+        compute_logψ(ansatz, starting_address(ansatz.hamiltonian))
+    else                # training loop - centering from last input saved in NN model::Chain
+        ansatz.model(ansatz.model.x)
     end
+    return _set_centering!(ansatz.replicas, ansatz, out)
+end
+
+# ground state: one scalar, as before
+function _set_centering!(::Nothing, ansatz, out)
     ansatz.logψ_centering = maximum(out)
     return ansatz.logψ_centering
 end
+

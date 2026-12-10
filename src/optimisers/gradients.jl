@@ -23,8 +23,6 @@ function apply_loss_mode!(grad, E_locs, w, E_mean, variance, α, mode)
         @. grad += α * w * ((E_locs - E_mean)^2 - variance) / σ
     elseif mode === :logvar
         @. grad += α * 2 * w * ((E_locs - E_mean)^2 - variance) / (variance + 1)
-    # elseif mode === :norm
-    #     @. grad += α * 4 * w * raw_norm * (raw_norm - 1)
     else
         error("Invalid loss mode: $mode")
     end

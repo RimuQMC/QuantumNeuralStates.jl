@@ -38,6 +38,76 @@ function _write_architecture(io, chain)
 end
 
 """
+    _write_ansatz_type(io, ansatz)
+
+Write the wave-function ansatz type under a `"Wave-function ansatz type:"` header
+(e.g. `LogPsi`, `LogPsiSignTanh` - [`AnsatzType`](@ref)). See [`save_master`](@ref).
+
+# Example
+    Wave-function ansatz type:
+        LogPsiSignTanh
+"""
+function _write_ansatz_type(io, ansatz)
+    println(io, "Wave-function ansatz type:")
+    println(io, "    ", nameof(typeof(ansatz.ansatz_type)))
+end
+
+"""
+    _write_replicas(io, ansatz)
+
+Write the number of replicas `R` under a `"Replicas:"` header (`1` for the ground state).
+See [`save_master`](@ref) and [`Replicas`](@ref).
+
+# Example
+    Replicas:
+        3
+"""
+function _write_replicas(io::IO, ansatz)
+    println(io, "Replicas:")
+    println(io, "    ", ansatz.R)
+end
+
+"""
+    _write_centering(io, ansatz)
+
+Write the log-amplitude centering under a `"Centering:"` header as one line: 
+`R` values R=replicas. See [`save_master`](@ref).
+
+# Example (R=3)
+    Centering:
+        2.4513 1.9872 2.1046
+"""
+function _write_centering(io::IO, ansatz)
+    println(io, "Centering:")
+    rep = ansatz.replicas
+    c = rep === nothing ? ansatz.logψ_centering : rep.logψ_centering
+    join(io, Float32.(c isa Number ? (c,) : Array(c)), ' ')
+    println(io)
+end
+
+"""
+    _write_eigvec(io, ansatz)
+
+Write the eigenvector transformation `U` under an `"Eigenvector transformation:"` header
+as one line of `R·R` values (column-major), or `none` without replicas.
+See [`save_master`](@ref).
+
+# Example (R=3)
+    Eigenvector transformation:
+        0.98 -0.12 0.05 0.11 0.97 -0.20 0.02 0.18 0.98
+"""
+function _write_eigvec(io::IO, ansatz)
+    println(io, "Eigenvector transformation:")
+    rep = ansatz.replicas
+    if rep === nothing
+        println(io, "none")
+    else
+        join(io, Float32.(vec(Array(rep.U))), ' ')
+        println(io)
+    end
+end
+
+"""
     _write_weights(io, θ)
 
 Write weights to an open IO stream.
@@ -100,16 +170,22 @@ end
     save_master(filename, θ, addrs, ansatz; num_width=3)
 
 Master function that saves everything needed to reconstruct a trained
-[`NeuralAnsatz`](@ref): the model's architecture signature, input scaling
-configuration, flat parameter vector, and the current VMC walker addresses.
+[`NeuralAnsatz`](@ref): the model's architecture signature, the wave-function ansatz
+type, input scaling configuration, mean-field flag, number of replicas, log-amplitude
+centering, eigenvector transformation, flat parameter vector, and the current VMC walker
+addresses.
 
-Loaded back with [`load_master`](@ref), which verifies the saved architecture
-and input scaling match the freshly-constructed `ansatz` before restoring `θ`.
+Loaded back with [`load_master`](@ref), which verifies the saved architecture, ansatz
+type, replica number and input scaling match the freshly constructed `ansatz` before
+restoring `θ`, the centering and `U`.
 
 ## Example of txt file
     Architecture:
         OccupationEncoding(grid=(4, 4), C=1)
-        Conv((3,),1=>100,relu,stride=1,pad=Periodic,LN=false) | Pool(mean) | Dense(100=>1,identity,LN=false)
+        Conv((3,),1=>100,relu,stride=1,pad=Periodic,LN=false) | Pool(mean) | Dense(100=>6,(identity, tanh, identity, tanh, identity, tanh),LN=false)
+
+    Wave-function ansatz type:
+        LogPsiSignTanh
 
     Input Scaling:
         scale function:
@@ -119,11 +195,20 @@ and input scaling match the freshly-constructed `ansatz` before restoring `θ`.
     Mean-Field:
         used: true
 
+    Replicas:
+        3
+
+    Centering:
+    <1 Float32 value (ground state) or R values (replicas)>
+
+    Eigenvector transformation:
+    <R·R Float32 values, column-major; `none` without replicas>
+
     Weights:
-        <Float32 values>
+    <Float32 values>
 
     Inputs:
-        0   0   0   0   0,   1   0   0   0   0, ...
+    0   0   0   0   0,   1   0   0   0   0, ...
 
 # Arguments
 * `filename`: path to write to.
@@ -136,22 +221,34 @@ and input scaling match the freshly-constructed `ansatz` before restoring `θ`.
 
 # Notes
 * The mean-field itself is not saved: it is rebuilt from the Hamiltonian when the
-    `ansatz` is constructed.
+  `ansatz` is constructed.
+* Centering and `U` are written as they are at the time of the call; `U` only has meaning
+  together with that centering. Call this after [`final_elocs_statistics!`](@ref), so that
+  `U` comes from the energy matrix averaged over the final measurements.
 """
 function save_master(filename::String, θ::AbstractVector, addrs::AbstractVector, ansatz;
                              num_width::Int=3)
     open(filename, "w") do io
         _write_architecture(io, ansatz.model)
         println(io)
+        _write_ansatz_type(io, ansatz)
+        println(io)
         _write_input_scale(io, ansatz)
         println(io)
         _write_mf(io, ansatz)
+        println(io)
+        _write_replicas(io, ansatz)
+        println(io)
+        _write_centering(io, ansatz)
+        println(io)
+        _write_eigvec(io, ansatz)
         println(io)
         _write_weights(io, θ)
         println(io)
         _write_addrs(io, addrs; num_width)
     end
-    @info "Saving $(length(θ)) weights, $(length(addrs)) addresses and " *
+    @info "Saving $(length(θ)) weights, $(length(addrs)) addresses, R = $(ansatz.R), " *
+          "$(nameof(typeof(ansatz.ansatz_type))) ansatz and " *
           "$(nameof(ansatz.input_scale_func)) input scaling (max_norm = $(ansatz.max_norm)) " *
           "to $filename"
 end
@@ -185,8 +282,8 @@ end
     load_master(ansatz, filename::String) -> (x, grid_changed)
 
 Load a saved model — written by [`save_master`](@ref) — into `ansatz`,
-after verifying it's compatible with the saved one (architecture, 
-input encoding, and input scaling).
+after verifying it's compatible with the saved one (architecture, input encoding,
+input scaling, mean-field, wave-function ansatz type and number of replicas).
 
 Returns the saved walker addresses `x` (matrix of `Int`) and `grid_changed`. If the grid
 changed, the saved addresses belong to the old grid and must not be used.
@@ -199,13 +296,19 @@ function load_master(ansatz, filename::String)
     lines = readlines(filename)
     # find the data lines by looking for the section headers
     arch_idx = findfirst(==("Architecture:"), lines)
+    type_idx = findfirst(==("Wave-function ansatz type:"), lines)   
     sc_idx = findfirst(==("Input Scaling:"), lines)
     mf_idx = findfirst(==("Mean-Field:"), lines)
+    rep_idx = findfirst(==("Replicas:"), lines)                     
+    cen_idx = findfirst(==("Centering:"), lines)                
+    U_idx = findfirst(==("Eigenvector transformation:"), lines)     
     w_idx = findfirst(==("Weights:"), lines)
     i_idx = findfirst(==("Inputs:"),  lines)
     @assert arch_idx !== nothing "Missing 'Architecture:' header"
+    @assert type_idx !== nothing "Missing 'Wave-function ansatz type:' header"
     @assert sc_idx !== nothing "Missing 'Input Scaling:' header"
     @assert mf_idx !== nothing "Missing 'Mean-Field:' header"
+    @assert rep_idx !== nothing "Missing 'Replicas:' header"
     @assert w_idx !== nothing "Missing 'Weights:' header"
     @assert i_idx !== nothing "Missing 'Inputs:' header"
 
@@ -234,18 +337,28 @@ function load_master(ansatz, filename::String)
     saved_nn == current_nn ||
         error("Network mismatch.\n  saved:  $saved_nn\n  current:  $current_nn")
 
+    # --- wave-function ansatz type ---
+    saved_type = strip(lines[type_idx + 1])
+    current_type = string(nameof(typeof(ansatz.ansatz_type)))
+    saved_type == current_type ||
+        error("Ansatz type mismatch: saved $saved_type, current $current_type")
+
+    # --- number of replicas ---
+    R = ansatz.R
+    saved_R = parse(Int, strip(lines[rep_idx + 1]))
+    saved_R == R ||
+        error("Replica mismatch: saved R=$saved_R, current R=$R")
+
     # --- scaling ---
-    saved_scale_name    = Symbol(parse_kv(lines[sc_idx + 1]))         # :log1p
-    saved_max_norm      = let s = parse_kv(lines[sc_idx + 2])         # "255" or "nothing"
+    saved_scale_name = Symbol(parse_kv(lines[sc_idx + 1]))      # :log1p
+    saved_max_norm = let s = parse_kv(lines[sc_idx + 2])        # "255" or "nothing"
         s == "nothing" ? nothing : parse(Int, s)
     end
     saved_normalisation = parse(Float32, parse_kv(lines[sc_idx + 3])) # 0.18033688f0
-    
+
     # --- input_scale_func needs to be same ---
     if haskey(SCALE_FUNCTIONS, saved_scale_name)
-        if ansatz.input_scale_func === SCALE_FUNCTIONS[saved_scale_name]
-            # ansatz.input_scale_func = SCALE_FUNCTIONS[saved_scale_name]
-        else
+        if ansatz.input_scale_func !== SCALE_FUNCTIONS[saved_scale_name]
             error("Loaded input_scale_func ($(SCALE_FUNCTIONS[saved_scale_name])) differs from " *
                   "ansatz one ($(ansatz.input_scale_func))")
         end
@@ -267,16 +380,15 @@ function load_master(ansatz, filename::String)
               "Construct the ansatz $(saved_mf ? "with" : "without") the mean-field to load these weights.")
     end
 
-    # --- line 2: weights ---
+    # --- weights ---
     θ_cpu = parse.(Float32, split(weights_line))
 
-    # --- line 3: inputs (columns separated by ", ") ---
+    # --- inputs (columns separated by ", ") ---
     col_strs = split(inputs_line, ", ")
     cols = [parse.(Int, split(strip(c))) for c in col_strs]
-    # check: all columns have same length
     @assert all(length(c) == length(cols[1]) for c in cols) "Input columns have inconsistent lengths"
     x = reduce(hcat, cols)   # Matrix{Int} of size (input_dim, batch)
-    
+
     rs = (); offset = 0
     for layer in ansatz.model.layers
         if !hasparams(layer)        # parameter-free layer check
@@ -305,28 +417,49 @@ function load_master(ansatz, filename::String)
     refparam = first(filter(hasparams, ansatz.model.layers))
     θ = similar(refparam.b, length(θ_cpu))
     copyto!(θ, θ_cpu)
-    
+
     scaling_old = saved_normalisation
     scaling_new = ansatz.normalisation
     ratio = Float32(scaling_old/scaling_new) # scaling = 1/N => inverse ratio
     first_param_seen = false
     for (layer, r) in zip(ansatz.model.layers, ranges)
-        hasparams(layer) || continue                 # Pool: nothing to load
-        layer.W .= reshape(view(θ, r.W), size(layer.W))
-        layer.b .= view(θ, r.b)
-        if !isnothing(r.γ)
-            layer.layer_norm.γ .= reshape(view(θ, r.γ), size(layer.layer_norm.γ))
-            layer.layer_norm.β .= reshape(view(θ, r.β), size(layer.layer_norm.β))
-        end
-        if !first_param_seen
-            layer.W .*= ratio
+        _set_params!(layer, θ, r)                    # no-op for parameter-free layers
+        if !first_param_seen && layer isa ParametricLayer
+            layer.W .*= ratio                        # input-normalisation rescaling
             first_param_seen = true
         end
     end
 
-    set_centering!(ansatz; first=true)
+    # --- centering (R values) ---
+    rep = ansatz.replicas
+    if cen_idx !== nothing
+        α = parse.(Float32, split(lines[cen_idx + 1]))
+        length(α) == R ||
+            error("Centering has $(length(α)) values, expected R=$R")
+        if rep === nothing
+            ansatz.logψ_centering = only(α)
+        else
+            copyto!(rep.logψ_centering, α)
+        end
+    else
+        set_centering!(ansatz; first=true)          # older files: recompute as before
+        R > 1 && @warn "load_master: no centering in $filename — a new centering was computed, " *
+                       "so the eigenvector transformation U is invalid. " *
+                       "Call final_elocs_statistics! to build a valid U."
+    end
 
-    @info "Weights loaded from $filename ($p parameters)"
+    # --- eigenvector transformation U (R×R, column-major; R>1 only) ---
+    if R > 1 && U_idx !== nothing
+        U = parse.(Float32, split(lines[U_idx + 1]))
+        length(U) == R^2 ||
+            error("Eigenvector transformation has $(length(U)) values, expected R²=$(R^2)")
+        copyto!(rep.U, reshape(U, R, R))
+    elseif R > 1
+        @warn "load_master: no eigenvector transformation U in $filename. " *
+              "Call final_elocs_statistics! to build it."
+    end
+
+    @info "Weights loaded from $filename ($p parameters, R = $R)"
     return x, grid_changed
 end
 

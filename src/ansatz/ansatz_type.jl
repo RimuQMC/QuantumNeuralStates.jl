@@ -53,7 +53,7 @@ See [`LogPsiSignTanh`](@ref) for a multi-output and [`LogPsi`](@ref) for a
 single-output example.
 """
 function log_psi!(ansatz, vals)
-    return log_psi!(ansatz.ansatz_type, ansatz, vals)
+    return log_psi!(ansatz.ansatz_type, ansatz.replicas, ansatz, vals)
 end
 
 """
@@ -95,7 +95,7 @@ some extra terms as `1/out[2]` in the second equation of the example, this extra
 be accounted in `init_gradient_seed!`.
 """
 function init_gradient_seed!(ansatz, seed)
-    return init_gradient_seed!(ansatz.ansatz_type, ansatz, seed)
+    return init_gradient_seed!(ansatz.ansatz_type, ansatz.replicas, ansatz, seed)
 end
 
 """
@@ -115,10 +115,16 @@ struct LogPsi <: AnsatzType
 end
 LogPsi() = LogPsi(1)
 
-function log_psi!(::LogPsi, ansatz, vals::AbstractArray{T}) where {T}
+function log_psi!(::LogPsi, ::Nothing, ansatz, vals::AbstractArray{T}) where {T}
     out1 = view(vals, 1, :) 
     out1 .= out1 .- ansatz.logψ_centering
     return out1, one(T) # log|ψ|, sign
+end
+
+function log_psi!(::LogPsi, rep::Replicas, ansatz, vals::AbstractArray{T}) where {T}
+    out1 = view(vals, 1:rep.J, :)                         # (J, N)
+    out1 .= out1 .- rep.logψ_centering
+    return out1, one(T)
 end
 
 function psi!(::LogPsi, ansatz, logψ::AbstractArray{T}, signψ) where {T}
@@ -126,8 +132,13 @@ function psi!(::LogPsi, ansatz, logψ::AbstractArray{T}, signψ) where {T}
     return logψ # final ψ - wave-function
 end
 
-function init_gradient_seed!(::LogPsi, ansatz, seed)
+function init_gradient_seed!(::LogPsi, ::Nothing, ansatz, seed)
     # fill!(seed, one(T)) - seed filled with ones() in initialisation in JacobianBuffer
+    return seed
+end
+
+function init_gradient_seed!(::LogPsi, rep::Replicas, ansatz, seed)
+    fill!(seed, one(eltype(seed)))
     return seed
 end
 
@@ -153,7 +164,7 @@ struct LogPsiSignTanh <: AnsatzType
 end
 LogPsiSignTanh() = LogPsiSignTanh(2)
 
-function log_psi!(::LogPsiSignTanh, ansatz, vals::AbstractArray{T}) where {T}
+function log_psi!(::LogPsiSignTanh, ::Nothing, ansatz, vals::AbstractArray{T}) where {T}
     out1 = view(vals, 1, :)
     out2 = view(vals, 2, :)
 
@@ -162,12 +173,21 @@ function log_psi!(::LogPsiSignTanh, ansatz, vals::AbstractArray{T}) where {T}
     return out1, out2 # view as: logψ, sign
 end
 
+function log_psi!(::LogPsiSignTanh, rep::Replicas, ansatz, vals::AbstractArray{T}) where {T}
+    J = rep.J
+    out1 = view(vals, 1:2:2J, :)                          # (J, N)  → log|ψ_j|
+    out2 = view(vals, 2:2:2J, :)                          # (J, N)  → sign ψ_j
+    out1 .= (out1 .+ log.(max.(abs.(out2), floatmin(T)))) .- rep.logψ_centering
+    out2 .= sign.(out2)
+    return out1, out2
+end
+
 function psi!(::LogPsiSignTanh, ansatz, logψ::AbstractArray{T}, signψ) where {T}
     logψ .= exp.(clamp.(logψ, T(-80), T(80))) .* signψ
     return logψ # final ψ - wave-function
 end
 
-function init_gradient_seed!(::LogPsiSignTanh, ansatz, seed)
+function init_gradient_seed!(::LogPsiSignTanh, ::Nothing, ansatz, seed)
     # ψ = exp(out[1])*out[2] -> out[2] = tanh(a[2])
     # dL/dout[1] = dL/dψ * dψ/dout[1] = dL/dψ * (ψ + 0) = dL/dψ * ψ
     #                                     = dL/dlogψ ---> so far loss gradients
@@ -180,6 +200,15 @@ function init_gradient_seed!(::LogPsiSignTanh, ansatz, seed)
     view(seed, 1, :) .= one(T)
     view(seed, 2, :) .= one(T) ./ safe_denom.(view(z, 2, :), T(1e-6))
 
+    return seed
+end
+
+function init_gradient_seed!(::LogPsiSignTanh, rep::Replicas, ansatz, seed)
+    J = rep.J
+    T = eltype(seed)
+    z = last(ansatz.model.layers).z
+    view(seed, 1:2:2J, :) .= one(T)
+    view(seed, 2:2:2J, :) .= one(T) ./ safe_denom.(view(z, 2:2:2J, :), T(1e-6))
     return seed
 end
 

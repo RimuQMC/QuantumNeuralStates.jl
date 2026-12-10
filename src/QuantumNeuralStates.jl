@@ -25,6 +25,9 @@ Machine Learning package designed to work with Rimu ([online](https://RimuQMC.gi
 
 function __init__()
     default_logger() # to enable Rimu work on GPU
+
+    # GR without any display window: plots are only written to files (savefig).
+    get!(ENV, "GKSwstype", "100")
 end
 
 include("./activations.jl")
@@ -44,6 +47,8 @@ include("./utils/network_health_statistics.jl")
 include("./utils/utils.jl")
 include("./utils/gpu_helpers.jl")
 include("./utils/io.jl")
+include("./replicas/replicas_helpers.jl")
+include("./replicas/replicas.jl")
 
 # Dispatch functions for Importance Sampling in Rimu
 import Rimu.DictVectors: deposit!   
