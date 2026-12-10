@@ -74,8 +74,8 @@ function Dense(channels::Pair{Int,Int}, acts::Tuple{Vararg{Function}};
                batch::Int=1, device::Function=identity, layer_norm=false, init_scale::Real=1)
     in, out = channels.first, channels.second
     T = Float32
-    acts = expand_activations(acts, out)                                 # ◆ NEW: repeat pattern
-    N = length(acts)                                                     # ◆ NEW: N == out
+    acts = expand_activations(acts, out)                            
+    N = length(acts)                                        
     std = _init_std(T, in, out, acts)     # see note below re: He/Glorot dispatch
     W = device(randn(T, out, in) .* std .* T(init_scale))
     b = device(T[_init_bias(T, act) for act in acts])       # tanh rows start at 1

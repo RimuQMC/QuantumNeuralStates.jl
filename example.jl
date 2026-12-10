@@ -49,7 +49,7 @@ model = Chain(input,
               batch=batch, device=device)
 
 ansatz = NeuralAnsatz(LogPsiSignTanh(), H, model; 
-                      input_scale_func=identity, mean_field=true, replicas=replic)#, jacobian_statistics=true, neuron_statistics=true)#; multiforward_buffer=batch*500) # NN ansatz for wave-functiwn
+                      input_scale_func=identity, mean_field=true, replicas=replic)
 
 # -------------------------------------------------------------------
 # ALL TRAINING VARIABLES
@@ -62,7 +62,7 @@ phases = [
         stop       = StopBuffer(var_thr=0.001),
         η          = 0.001f0,
         λ          = 0.001f0,
-        # d_loose    = 1f-2,
+        # d_loose    = 1f-1,
         skip       = [(1, 20)],  # (epoch, B) → burnin B
         # skip       = [(1, 20)],  # (epoch, B) → burnin B
         # truncation = 3*3,
@@ -82,13 +82,13 @@ phases = [
 # SAVE_MARKOV = false
 # OCCFILE = "./test_replicas/fig/example_walker_distro_alpha10_1.pdf" # saving plot of final walker distribution
 # OCC_PLOT = true
-SAVEFILE = "./test_replicas/weights/Froehlich_2D_225_alpha3_l5_new_1.txt"
+SAVEFILE = "./test_replicas/weights/Froehlich_2D_225_alpha3_l5_3_test.txt"
 SAVE_WEIGHTS = false
-LOADFILE = "./test_replicas/weights/Froehlich_2D_225_alpha3_l5_2.txt"
-LOAD_WEIGHTS = false
+LOADFILE = "./test_replicas/weights/Froehlich_2D_225_alpha3_l5_3.txt"
+LOAD_WEIGHTS = true
 MARKOVFILE = "MarkovChain.txt" # saving Markov Chain
 SAVE_MARKOV = false
-OCCFILE = "./test_replicas/fig/Froehlich_2D_225_alpha3_l5_new_1.pdf" # saving plot of final walker distribution
+OCCFILE = "./test_replicas/fig/Froehlich_2D_225_alpha3_l5_3.pdf" # saving plot of final walker distribution
 OCC_PLOT = false
 
 # --------------------------------------------------------------------------------------------------------------------------------------

@@ -6,46 +6,46 @@ Buffers for the NES ansatz in matrix form, with `J` states and `R = J` replicas 
 `B` walkers. NN columns are blocked by replica: column `c = (r - 1) * B + b` is
 replica `r` of walker `b`.
 
-◆ CHANGED: each walker matrix is stored fully equilibrated,
+Each walker matrix is stored fully equilibrated,
 
-    Â_b[j, r] = sign ψ_j(x_c) · exp(log|ψ_j(x_c)| − α_j − β_c − γ_{j,b}),
-    β_c     = max_j (log|ψ_j(x_c)| − α_j)              column shift, (R·B,)
-    γ_{j,b} = max_r (log|ψ_j(x_c)| − α_j − β_c) ≤ 0    row shift,    (J, B)
+    `Â_b[j, r] = sign ψ_j(x_c) · exp(log|ψ_j(x_c)| − α_j − β_c − γ_{j,b})`,
+    `β_c     = max_j (log|ψ_j(x_c)| − α_j)`              column shift, (R·B,)
+    `γ_{j,b} = max_r (log|ψ_j(x_c)| − α_j − β_c) ≤ 0`    row shift,    (J, B)
 
 so |Â_b| ≤ 1 and (Hadamard) |det Â_b| ≤ J^{J/2}, |adj Â_b| ≤ J^{(J−1)/2}: both are
 always representable. β and γ cancel in every ratio within one walker (spawns of
 column c use β_c and γ_{·,b}); α_j (`logψ_centering`, already in `n_logψ`) is the
 batch-global gauge.
 
-◆ CHANGED: instead of the inverse, adjugate and determinant are stored separately,
+Instead of the inverse, adjugate and determinant are stored separately,
 Â_b^{-1} = adj Â_b / det Â_b. Division by det happens only where needed (local
 energy, gradient seed, energy matrix).
 
 # Fields
 * `J`, `R`, `B`: number of states, replicas (`R == J`) and walkers.
 * `Ψn`: (J, R, B) scratch: Â_b during the elimination, E_walker in `energy_matrix!`.
-* `Ψn_adj`: (R, J, B) adj(Â_b)[r, j]; zero for invalid walkers.          ◆ NEW (was Ψn_inv)
-* `logdet`: (B,) log|det Â_b|; 0 for invalid walkers.                    ◆ NEW
-* `sgndet`: (B,) sign of det Â_b; 0 = invalid walker.                    ◆ NEW (replaces singular)
-* `logβ`: (R·B,) column shifts β_c.                                      ◆ NEW
-* `logγ`: (J, B) row shifts γ_{j,b}.                                     ◆ NEW
+* `Ψn_adj`: (R, J, B) adj(Â_b)[r, j]; zero for invalid walkers.         
+* `logdet`: (B,) log|det Â_b|; 0 for invalid walkers.                   
+* `sgndet`: (B,) sign of det Â_b; 0 = invalid walker.               
+* `logβ`: (R·B,) column shifts β_c.                                     
+* `logγ`: (J, B) row shifts γ_{j,b}.                                
 * `grads`: (p, B) per-walker gradients ∂ log|D(X_b)| / ∂θ.
 * `logψ_centering`: (J,) per-state centering α_j.
 * `E_mat`: (J, J) weighted energy matrix Ē ≈ S⁻¹H.
 * `U`: (J, J) eigenvectors, φ_i = Σ_j U[j, i] ψ_j (α-centered basis).
 """
-struct Replicas{A1<:AbstractVector, A2<:AbstractMatrix, A3<:AbstractArray}   # ◆ CHANGED: AB removed
+struct Replicas{A1<:AbstractVector, A2<:AbstractMatrix, A3<:AbstractArray}
     J::Int                      # number of states
     R::Int                      # number of replicas (= J)
     B::Int                      # number of walkers
 
     # walker matrices (fully equilibrated): adj + det
     Ψn::A3                      # (J, R, B)  scratch
-    Ψn_adj::A3                  # (R, J, B)  adj(Â_b)[r, j]              ◆ NEW (was Ψn_inv)
-    logdet::A1                  # (B,)       log|det Â_b|                ◆ NEW
-    sgndet::A1                  # (B,)       sign det Â_b, 0 = invalid   ◆ NEW (replaces singular)
-    logβ::A1                    # (B·R,)     column shift β_c            ◆ NEW
-    logγ::A2                    # (J, B)     row shift γ_{j,b}           ◆ NEW
+    Ψn_adj::A3                  # (R, J, B)  adj(Â_b)[r, j]     
+    logdet::A1                  # (B,)       log|det Â_b|               
+    sgndet::A1                  # (B,)       sign det Â_b, 0 = invalid   
+    logβ::A1                    # (B·R,)     column shift β_c           
+    logγ::A2                    # (J, B)     row shift γ_{j,b}          
 
     # per-sample gradients - replica reduced
     grads::A2                   # (p, B), filled by reduce_replicas!
@@ -59,37 +59,46 @@ function Replicas(backend, ::Type{T}, J::Int, R::Int, B::Int, p::Int) where {T}
     J == R || throw(ArgumentError("determinant needs R == J (got J=$J, R=$R)"))
     return Replicas(J, R, B,
             KernelAbstractions.allocate(backend, T, J, R, B),      # Ψn
-            KernelAbstractions.zeros(backend, T, R, J, B),         # Ψn_adj  [r, j, b]   ◆ NEW
-            KernelAbstractions.zeros(backend, T, B),               # logdet              ◆ NEW
-            KernelAbstractions.zeros(backend, T, B),               # sgndet              ◆ NEW
-            KernelAbstractions.zeros(backend, T, R * B),           # logβ                ◆ NEW
-            KernelAbstractions.zeros(backend, T, J, B),            # logγ                ◆ NEW
+            KernelAbstractions.zeros(backend, T, R, J, B),         # Ψn_adj
+            KernelAbstractions.zeros(backend, T, B),               # logdet         
+            KernelAbstractions.zeros(backend, T, B),               # sgndet     
+            KernelAbstractions.zeros(backend, T, R * B),           # logβ               
+            KernelAbstractions.zeros(backend, T, J, B),            # logγ           
             KernelAbstractions.allocate(backend, T, p, B),         # grads
             KernelAbstractions.zeros(backend, T, J),               # logψ_centering
             KernelAbstractions.zeros(backend, T, J, J),            # E_mat
             KernelAbstractions.zeros(backend, T, J, J))            # U
 end
 
-# ◆ NEW: determinant access, dispatched on replicas / ground state (no det → factor 1)
+"""
+    _det_args(rep) -> (logdet, sgndet)
+
+Return the stored determinant data of the walker matrices for use inside kernels.
+
+* `rep::Replicas`: `(rep.logdet, rep.sgndet)`, the (B,) vectors of
+  log|det Â_b| and sign(det Â_b) (`sgndet[b] = 0` marks an invalid walker).
+* `rep::Nothing` (ground state, no replicas): `(nothing, nothing)`, so that
+  [`_inv_det`](@ref) and [`_abs_det`](@ref) dispatch to the factor 1.
+
+Lets the same kernel serve both cases without branching on replicas.
+"""
 _det_args(::Nothing) = (nothing, nothing)
 _det_args(rep::Replicas) = (rep.logdet, rep.sgndet)
 
 """
-    build_adj!(rep, n_logψ, n_sign, grad_mask) -> Ψn_adj          ◆ NEW (replaces build_Ψ_inv!)
+    build_adj!(rep, n_logψ, n_sign, grad_mask) -> Ψn_adj
 
-For every walker: compute the shifts β_c (columns) and γ_{j,b} (rows), build the
-fully equilibrated Â_b, and run Gauss–Jordan with partial pivoting to get Â_b^{-1}
-and det Â_b; store adj Â_b = det Â_b · Â_b^{-1} and (log|det|, sign) separately.
+Compute, for every walker, the adjugate and determinant of its equilibrated matrix
+Â_b by launching [`_kernel_adj_batched!`](@ref) (one thread per walker). Results are
+written to `rep.Ψn_adj`, `rep.logdet`, `rep.sgndet`, `rep.logβ` and `rep.logγ`;
+`rep.Ψn` is used as scratch. Without replicas (`rep::Nothing`) this is a no-op.
 
-A numerically zero pivot (|piv| < eps; entries of Â are ≤ 1) is replaced by ±eps:
-a round-off-level perturbation of Â, so the result is the adjugate of a matrix within
-rounding of Â (adj is continuous). There is no singular case: at det → 0 the CTMC
-weight → 0 while adj and the proposal stay well defined.
+Storing adj and det instead of the inverse keeps everything finite at nodes:
+proposals use the adjugate, the CTMC weight only multiplies by |det|, and division
+by det happens only where the true ratio is needed.
 
-Only non-finite network output (NaN / +Inf) makes a walker invalid: adj = 0,
-logdet = 0, sgndet = 0, `grad_mask[b] = true`. All its ratios are then 0, so it is
-also dead (Γ = 0) → energy mask + escape move. `grad_mask` is only set to `true` here
-and must be reset before (see [`ctmc_sample!`](@ref)).
+`grad_mask` only receives `true` (invalid walkers) and must be reset before the
+call (see [`ctmc_sample!`](@ref)).
 """
 build_adj!(::Nothing, n_logψ, n_sign, grad_mask) = nothing
 
@@ -103,21 +112,18 @@ end
 """
     apply_replica_seed!(ansatz, seed, n_logψ, n_sign, grad_mask; κ_max = 100) -> seed
 
-Multiply the gradient seed of state j in column c = (r-1)·B + b by
+Turn the prefilled gradient seed (from [`init_gradient_seed!`](@ref)) into the seed
+of log|D| and apply the hard gradient mask. Must run after `init_gradient_seed!` and
+before backprop.
 
-    A_b[j, r] = Â_b[j, r] · adj(Â_b)[r, j] / det Â_b   (= Ψ_b[j, r] Ψ_b^{-1}[r, j]),   ◆ CHANGED
+* With replicas: launches [`_kernel_replica_seed!`](@ref). Afterwards backprop +
+  [`reduce_replicas!`](@ref) gives O_b = ∂ log|det Ψ_b| / ∂θ (Jacobi's formula).
+* Without replicas: launches [`_kernel_gs_condition!`](@ref), which only checks and
+  masks the seed.
 
-so that backprop + [`reduce_replicas!`](@ref) gives O_b = ∂ log|det Ψ_b| / ∂θ
-(Jacobi's formula). β and γ cancel.
-
-◆ CHANGED, hard gradient mask: if κ_b = max_{j,r} |A_b[j, r]| > κ_max (1 for a
-perfectly conditioned Ψ_b), A is non-finite, or the walker is already in `grad_mask`
-(invalid), all R seed columns of walker b are zeroed and `grad_mask[b] = true`.
-Near a node 1/det makes κ_b large, so those walkers are caught here.
-The energy mask `clipped` is NOT touched anymore.
-
-Without replicas only non-finite or amplified (> κ_max) seeds are masked.
-Must run after [`init_gradient_seed!`](@ref) and before backprop.
+Walkers whose final seed is non-finite or exceeds `κ_max` (close to a node) get a
+zero seed and `grad_mask[b] = true`. Only the gradient mask is written; the energy
+mask `clipped` is not touched.
 """
 apply_replica_seed!(ansatz, seed, n_logψ, n_sign, grad_mask; κ_max = 100f0) =
     apply_replica_seed!(ansatz.replicas, ansatz, seed, n_logψ, n_sign, grad_mask; κ_max)
@@ -125,7 +131,7 @@ apply_replica_seed!(ansatz, seed, n_logψ, n_sign, grad_mask; κ_max = 100f0) =
 # ground state
 function apply_replica_seed!(::Nothing, ansatz, seed, n_logψ, n_sign, grad_mask; κ_max = 100f0)
     backend = KernelAbstractions.get_backend(seed)
-    _kernel_gs_condition!(backend)(seed, grad_mask, eltype(seed)(κ_max);   # ◆ CHANGED arg order
+    _kernel_gs_condition!(backend)(seed, grad_mask, eltype(seed)(κ_max);
                                    ndrange = length(grad_mask))
     return seed
 end
@@ -135,7 +141,7 @@ function apply_replica_seed!(rep::Replicas, ansatz, seed, n_logψ, n_sign, grad_
     backend = KernelAbstractions.get_backend(seed)
     _kernel_replica_seed!(backend)(seed, grad_mask, n_logψ, n_sign, rep.Ψn_adj, rep.logdet,
                                    rep.sgndet, rep.logβ, rep.logγ, rep.B, S,
-                                   eltype(seed)(κ_max); ndrange = rep.B)   # ◆ CHANGED: B threads
+                                   eltype(seed)(κ_max); ndrange = rep.B)
     return seed
 end
 

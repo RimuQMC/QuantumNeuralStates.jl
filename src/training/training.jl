@@ -260,14 +260,14 @@ function run_training_loop(H, ansatz, addr, phases::Vector{TrainingPhase};
         append!(all_E_err, E_err_hist)
         append!(all_var, var_hist)
     end # phase loop
-    
-    if save
-        save_master(savefile, jac_buf.θ, addrs_n, ansatz)
-    end
 
     # final VMC energy estimate of trained NN 
     final_elocs_statistics!(last(phases).vmc_sampler, vmc_buf, jac_buf, H, addrs_n, ansatz;
                             occ_file=occfile, plot_occ=occplot)
+    
+    if save
+        save_master(savefile, jac_buf.θ, addrs_n, ansatz)
+    end
     
     return all_E, all_E_err, all_var, addrs_n
 end

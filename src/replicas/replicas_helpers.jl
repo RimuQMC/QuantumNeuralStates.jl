@@ -1,17 +1,53 @@
 
 # parent p: is a position on R*B 
 
+"""
+    _sign_at(s, j, c)
+
+Return the sign of state `j` in NN column `c`.
+
+* `s::AbstractArray`: per-state, per-column signs (e.g. `n_sign` of shape (J, R·B)),
+  returns `s[j, c]`.
+* `s::Number`: a single sign for all entries (e.g. real, positive ansatz without
+  sign output), returned unchanged.
+"""
 @inline _sign_at(s::AbstractArray, j, c) = s[j, c]
 @inline _sign_at(s::Number, j, c) = s
 
+"""
+    _inv_det(logdet, sgndet, b, T) -> T
+
+Return `1 / det Â_b` for walker `b`, computed as
+`sgndet[b] · exp(−logdet[b])` with the exponent capped at 80 to avoid overflow.
+Gives `0` for invalid walkers (`sgndet[b] = 0`) and `1` without replicas
+(`logdet = sgndet = nothing`). 
+
+Used where the true ratio ρ = ρ̃ / det Â_b is required (local energy, gradient seed).
+"""
 @inline _inv_det(::Nothing, ::Nothing, b, ::Type{T}) where {T} = one(T)
 @inline _inv_det(logdet, sgndet, b, ::Type{T}) where {T} =
     sgndet[b] * exp(min(-logdet[b], T(80)))                 # 1 / det Â_b, 0 if invalid
 
+"""
+    _abs_det(logdet, b, T) -> T
+
+Return `|det Â_b| = exp(logdet[b])` for walker `b`, or `1` without replicas
+(`logdet = nothing`). Used for the CTMC weight w_b ∝ |det Â_b| / Σ_g |ρ̃_g|,
+where the determinant is only multiplied, never divided.
+"""
 @inline _abs_det(::Nothing, b, ::Type{T}) where {T} = one(T)
 @inline _abs_det(logdet, b, ::Type{T}) where {T} = exp(logdet[b])   # |det Â_b|
 
-# ◆ NEW (replaces _kernel_build_Ψ! + _kernel_inv_batched!), one thread per walker
+"""
+    _kernel_adj_batched!(adj, A, logdet, sgndet, logβ, logγ, grad_mask, n_logψ, n_sign, B)
+
+One thread per walker `b`. Computes the column shifts β_c and row shifts γ_{j,b},
+builds the equilibrated matrix Â_b (|entries| ≤ 1) in `A`, and inverts it by
+Gauss–Jordan with partial pivoting (numerically zero pivots → ±eps). Stores the
+adjugate `adj[:, :, b] = det Â_b · Â_b⁻¹`, `logdet[b] = log|det Â_b|` and
+`sgndet[b] = sign(det Â_b)`. Walkers with non-finite input or result get
+`adj = 0`, `sgndet = 0` and `grad_mask[b] = true`. `A` is overwritten (scratch).
+"""
 @kernel function _kernel_adj_batched!(adj, A, logdet, sgndet, logβ, logγ, grad_mask,
                                       @Const(n_logψ), n_sign, B)
     b = @index(Global)
@@ -128,7 +164,16 @@
     sgndet[b] = sgn
 end
 
-# ◆ CHANGED: dropped walkers also get a zero seed (NaN · 0 would still be NaN in minSR)
+"""
+    _kernel_gs_condition!(seed, grad_mask, κ_max)
+
+Ground state (no replicas), one thread per walker `b`. Checks the prefilled
+gradient seed: if any entry of `seed[:, b]` is non-finite or exceeds `κ_max` in
+magnitude (for `LogPsiSignTanh`: |o₂| < 1/κ_max, i.e. close to a node), or the
+walker is already in `grad_mask`, all its seeds are set to zero and
+`grad_mask[b] = true`. Zeroing (instead of relying on weight 0) keeps NaN out of
+the Jacobian.
+"""
 @kernel function _kernel_gs_condition!(seed, grad_mask, κ_max)
     b = @index(Global, Linear)                    # walker
     T = eltype(seed)
@@ -145,13 +190,36 @@ end
     end
 end
 
-# ◆ NEW: A_b[j, r]; Â·adj first (both bounded), then the 1/det factor
+"""
+    _seed_factor(n_logψ, n_sign, adj, logβ, logγ, inv_d, j, r, c, b, T) -> T
+
+Jacobi factor A_b[j, r] = Ψ_b[j, r] · Ψ_b⁻¹[r, j] of state `j` and replica `r`
+(NN column `c`) of walker `b`, computed from the stored quantities as
+
+    A_b[j, r] = Â_b[j, r] · adj(Â_b)[r, j] · (1 / det Â_b),
+
+with Â_b[j, r] = sign · exp(ℓ_jc − β_c − γ_jb). The shifts β, γ cancel exactly.
+The bounded product Â · adj is formed first, then multiplied by [`_inv_det`](@ref).
+"""
 @inline function _seed_factor(n_logψ, n_sign, adj, logβ, logγ, inv_d, j, r, c, b, ::Type{T}) where {T}
     Âjr = _sign_at(n_sign, j, c) * exp(max(n_logψ[j, c] - logβ[c] - logγ[j, b], T(-80)))
     return (Âjr * adj[r, j, b]) * inv_d
 end
 
-# ◆ CHANGED: one thread per walker (κ_b needs all R columns before any seed is touched)
+"""
+    _kernel_replica_seed!(seed, grad_mask, n_logψ, n_sign, adj, logdet, sgndet,
+                          logβ, logγ, B, S, κ_max)
+
+With replicas, one thread per walker `b`. Turns the prefilled seed
+(∂ log ψ_j / ∂ output) into the seed of log|det Ψ_b| by multiplying the rows of
+state `j` in column `c = (r-1)·B + b` with A_b[j, r] (see [`_seed_factor`](@ref)),
+so that backprop + replica reduction gives O_b = ∂ log|det Ψ_b| / ∂θ.
+
+Pass 1 checks all final seed values `A_b[j, r] · seed` of the walker: if any is
+non-finite or exceeds `κ_max` in magnitude, or the walker is already in
+`grad_mask` (invalid), pass 2 sets all its `J·S` rows in all `R` columns to zero and
+marks `grad_mask[b] = true`; otherwise the seeds are multiplied in place.
+"""
 @kernel function _kernel_replica_seed!(seed, grad_mask, @Const(n_logψ), n_sign, @Const(adj),
                                        @Const(logdet), @Const(sgndet), @Const(logβ),
                                        @Const(logγ), B, S, κ_max)
@@ -193,7 +261,13 @@ end
     end
 end
 
-# c_j = max over all columns of state j; one thread per state
+"""
+    _kernel_state_max!(shift, logψ)
+
+One thread per state `j`. Writes `shift[j] = max_c logψ[j, c]`, the maximum
+log-amplitude of state `j` over all NN columns (the whole batch). Used to set the
+batch-global per-state centering α_j ([`logψ_centering`](@ref)).
+"""
 @kernel function _kernel_state_max!(shift, @Const(logψ))
     j = @index(Global)
     T = eltype(shift)

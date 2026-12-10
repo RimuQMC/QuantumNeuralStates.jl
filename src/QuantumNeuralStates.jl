@@ -25,6 +25,9 @@ Machine Learning package designed to work with Rimu ([online](https://RimuQMC.gi
 
 function __init__()
     default_logger() # to enable Rimu work on GPU
+
+    # GR without any display window: plots are only written to files (savefig).
+    get!(ENV, "GKSwstype", "100")
 end
 
 include("./activations.jl")

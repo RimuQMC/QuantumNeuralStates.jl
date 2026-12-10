@@ -22,7 +22,7 @@ end
 
 """
     vmc_energy(H, ansatz, addrs_n, vmc_buf, jacobian_buf; kwargs...)
-        -> E_mean, variance, addrs_n, acceptance, weights, weights_grad
+        -> E_mean, variance, addrs_n, acceptance, weights, weights_grad, grads_n, eigen_energies
 
 Estimate the variational energy ``\\langle H \\rangle_\\psi`` with Variational Monte Carlo (VMC).
 
@@ -51,20 +51,26 @@ and variance. Type of sampling is decided in [`vmc_sample!`](@ref).
 * `addrs_n`: final walker positions (the same array as the input `addrs_n`).
 * `acceptance`: fraction of walkers that moved in the last step, in `[0, 1]`.
   For Metropolis this is the acceptance rate. For lazy CTMC it is about `0.75`.
-* `weights`: `(B,)` per-sample weights used in the averages.
+* `weights`: `(B,)` energy weights used for `E_mean`, `variance` and the energy matrix.
+* `weights_grad`: `(B,)` gradient weights (gradient mask applied), to be used in minSR.
+* `grads_n`: `(p, B)` per-sample gradients ``O_b``.
+* `eigen_energies`: individual energies ``E_0 \\le E_1 \\le \\dots`` from
+  [`diagonalize_energies!`](@ref); `nothing` without replicas.
 
 # Notes
 * **Thermalisation:** during the `burnin` steps only the walkers move. Local energies
   and gradients are not computed, which keeps burn-in cheap.
 * **Weights:** Metropolis weights are uniform (`1/B`). CTMC weights are residence times,
-  see [`get_ctmc_weights!`](@ref).
+  see [`get_ctmc_weights!`](@ref). `weights` and `weights_grad` differ only by the
+  gradient mask.
 * **Sanity checks:** an error is thrown if the local energies or gradients contain
   `NaN`/`Inf`.
 
 # Example
 ```julia
-E, var, addrs, acc, w = vmc_energy(H, ansatz, addrs_n, vmc_buf, jac_buf;
-                                   vmc_sampler=:ctmc, burnin=50, eclamp=true)
+E, var, addrs, acc, w, w_grad, grads, eigs =
+    vmc_energy(H, ansatz, addrs_n, vmc_buf, jac_buf;
+               vmc_sampler=:ctmc, burnin=50, eclamp=true)
 ```
 """
 function vmc_energy(H, ansatz, addrs_n, vmc_buf, jacobian_buf;
