@@ -204,6 +204,29 @@ function Rimu.Interfaces.apply_operator!(
 end
 
 """
+    apply_operator_physical!(working_memory, target, source, ham; boost=1)
+
+First half of the importance-sampled step for the spectral Gram–Schmidt scheme: spawn
+with `1/ψ_src` (see `deposit!`), collect, and move into `target` without compression.
+`target` then holds the new vector in the physical basis; `× ψ_dst` and compression are
+applied later in `advance!`.
+"""
+function apply_operator_physical!(working_memory, target::PDVec, source::PDVec, ham; boost=1)
+    ansatz = ham.hamiltonian.ansatz
+    ansatz.first_iter && _ansatz_first_modify!(source, ansatz)
+
+    stat_names, stats = Rimu.DictVectors.perform_spawns!(working_memory, source, ham, boost)
+    Rimu.DictVectors.collect_local!(working_memory)
+    sync_stat_names, sync_stats = Rimu.DictVectors.synchronize_remote!(working_memory)
+    target, comp_stat_names, comp_stats =
+        Rimu.DictVectors.move_and_compress!(NoCompression(), target, working_memory)
+
+    stat_names = (stat_names..., sync_stat_names...)
+    stats = (stats..., sync_stats...)
+    return stat_names, stats, working_memory, target
+end
+
+"""
     Rimu.DictVectors.deposit!(c, k, val, parent) -> deposit!(c, k, val, p_addr => p_value)
 
 This is custom dispatch function for calling the NeuralAnsatz Importance Sampling
@@ -233,3 +256,106 @@ function Rimu.DictVectors.deposit!(
 
     return deposit!(c, k, val, addr => last(parent))
 end
+
+# function advance!(algorithm, report, state::Rimu.ReplicaState, replica::Rimu.SpectralState{N, <:NTuple{N, ::SingleState{H<:Rimu.Hamiltonians.ScaledOrShiftedHamiltonian{<:Any,<:Any,<:Any,
+#                     <:Gutzwiller.AnsatzSampling{Adj,<:Any,<:Any,<:NeuralAnsatz,<:Any}},<:Any,<:Any,<:Any,<:Any,<:Any,<:Any}}, GramSchmidt_mid{N}}) where {N}
+#     for i in 1:N
+#         s_state = replica[i]
+#         @unpack reporting_strategy = state
+#         @unpack hamiltonian, v, pv, wm, id, shift_parameters = s_state
+#         @unpack shift, pnorm, time_step = shift_parameters
+#         @unpack shift_strategy, time_step_strategy = algorithm
+#         step = state.step[]
+#
+#         ### PROPAGATOR ACTS
+#         ### FROM HERE
+#         transition_op = I + time_step * (shift*I - hamiltonian)
+#
+#         # Step - spawn to working memory (wm) and collect in result in target (pv)
+#         step_stat_names, step_stat_values, wm, pv = apply_operator_physical!(wm, pv, v, transition_op)
+#
+#         # pv was mutated and now contains the new vector.
+#         v, pv = (pv, v)
+#
+#         @pack! s_state = v, pv, wm
+#     end
+#
+#     proceed = true
+#     if state.step[] % replica.spectral_strategy.orthogonalization_interval == 0
+#         for i in 1:N
+#             for j in 1:i-1
+#                 u = replica[i].v
+#                 v = replica[j].v
+#                 add!(u, v, -dot(u, v) / norm(v)^2)
+#             end
+#         end
+#     end
+#
+#     for i in 1:N
+#         s_state = replica[i]
+#         @unpack reporting_strategy = state
+#         @unpack hamiltonian, v, pv, wm, id, shift_parameters = s_state
+#         @unpack shift, pnorm, time_step = shift_parameters
+#         @unpack shift_strategy, time_step_strategy = algorithm
+#         step = state.step[]
+#
+#         # modify new walkers values with (* ψ_target) -> completing guiding ratio
+#         _ansatz_modify_new!(v, ham.hamiltonian.ansatz, Adj)
+#
+#         # result vector compressed to v
+#         stat_names, init = Rimu.DictVectors.step_stats(compression)
+#         stats = Rimu.DictVectors.Folds.mapreduce(Rimu.DictVectors.add, v.segments; init) do seg
+#             Rimu.DictVectors.compress!(compression, seg)
+#         end
+#
+#         # Stats:
+#         tnorm, len = walkernumber_and_length(v)
+#
+#         # Updates
+#         time_step = update_time_step(time_step_strategy, time_step, tnorm)
+#
+#         shift_stats, proceed = update_shift_parameters!(
+#             shift_strategy, shift_parameters, tnorm, v, pv, step, report
+#         )
+#
+#         @pack! s_state = v, pv, wm
+#         ### TO HERE
+#
+#         if step % reporting_interval(state.reporting_strategy) == 0
+#             # Note: post_step_stats must be called after packing the values.
+#             post_step_stats = post_step_action(state.post_step_strategy, s_state, step)
+#
+#             # Reporting
+#             if !(time_step_strategy isa ConstantTimeStep) # report time_step unless it is constant
+#                 report!(reporting_strategy, step, report, (; time_step), id)
+#             end
+#
+#             report!(reporting_strategy, step, report, (; len), id)
+#             report!(reporting_strategy, step, report, shift_stats, id) # shift, norm, shift_mode
+#
+#             report!(reporting_strategy, step, report, step_stat_names, step_stat_values, id)
+#             report_annihilations!(
+#                 reporting_strategy,
+#                 step,
+#                 report,
+#                 v,
+#                 step_stat_names,
+#                 step_stat_values,
+#                 pnorm,
+#                 tnorm,
+#                 id
+#             )
+#             report!(reporting_strategy, step, report, post_step_stats, id)
+#         end
+#
+#         if len == 0
+#             @error "Population in state $(s_state.id) is dead. Aborting."
+#             return false
+#         end
+#         if len > state.max_length[]
+#             @error "`max_length` reached in state $(s_state.id). Aborting."
+#             return false
+#         end
+#     end
+#     return proceed
+# end

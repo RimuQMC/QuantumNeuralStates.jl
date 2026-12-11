@@ -19,9 +19,9 @@ N = 255 # number of particles
 # M = 10 # number of sites
 # addr = near_uniform(BoseFS{N,M}) # Rimu
 # H = HubbardReal1D{Float32}(addr; u=0.1) # Rimu
-M = 15*15 # number of sites
+M = 21 # number of sites
 addr = BoseFS{missing, M}()                                  # phonon vacuum, variable phonon number
-H    = FroehlichPolaron{Float32}(addr; D = 2, alpha = 3, l = 5, mode_cutoff=N)
+H    = FroehlichPolaron{Float32}(addr; D = 1, alpha = 3, l = 5, mode_cutoff=N)
 
 # -------------------------------------------------------------------
 # NN Model
@@ -30,22 +30,22 @@ replic = 3
 batch  = 1024*replic
 act = relu
 pad = Zeros()
-input = OccupationEncoding((15,15), H; device=device)
+input = OccupationEncoding((M,), H; device=device)
 model = Chain(input,
-              Dense(nsites(input)*nchannels(input)=>100, tanh; batch=batch, device=device, layer_norm=true), 
-              Dense(100=>100, tanh; batch=batch, device=device, layer_norm=true), 
-              Dense(100=>100, tanh; batch=batch, device=device, layer_norm=true), 
-              # Dense(50=>50, tanh; batch=batch, device=device, layer_norm=true), 
-              Dense(100=>100, tanh; batch=batch, device=device, layer_norm=true), 
-              Dense(100=>2*replic, (identity, tanh); batch=batch, device=device, init_scale=1);
+              # Dense(nsites(input)*nchannels(input)=>100, tanh; batch=batch, device=device, layer_norm=true), 
+              # Dense(100=>100, tanh; batch=batch, device=device, layer_norm=true), 
+              # Dense(100=>100, tanh; batch=batch, device=device, layer_norm=true), 
+              # # Dense(50=>50, tanh; batch=batch, device=device, layer_norm=true), 
+              # Dense(100=>100, tanh; batch=batch, device=device, layer_norm=true), 
+              # Dense(100=>2*replic, (identity, tanh); batch=batch, device=device, init_scale=1);
               # Dense(500=>1, identity; batch=batch, device=device); 
 
-              # Conv((3,3), nchannels(input)=>32, act; batch=batch, device=device, pad=pad),
-              # # Conv((3,3), 32=>32, act; batch=batch, device=device, pad=pad),
-              # Conv((3,3), 32=>32, act; batch=batch, device=device, pad=pad),
-              # Conv((3,3), 32=>1, identity; batch=batch, device=device, pad=pad),
-              # Pool(:sum; device=device),
-              # Dense(1=>1, identity; batch=batch, device=device, init_scale=0.1);
+              Conv((3,), nchannels(input)=>64, act; batch=batch, device=device, pad=pad),
+              Conv((3,), 64=>64, act; batch=batch, device=device, pad=pad),
+              Conv((3,), 64=>64, act; batch=batch, device=device, pad=pad),
+              Conv((3,), 64=>2*replic, identity; batch=batch, device=device, pad=pad),
+              Pool(:sum; device=device),
+              Dense(2*replic=>2*replic, (identity, tanh); batch=batch, device=device, init_scale=0.1);
               batch=batch, device=device)
 
 ansatz = NeuralAnsatz(LogPsiSignTanh(), H, model; 
@@ -85,7 +85,7 @@ phases = [
 SAVEFILE = "./test_replicas/weights/Froehlich_2D_225_alpha3_l5_3_test.txt"
 SAVE_WEIGHTS = false
 LOADFILE = "./test_replicas/weights/Froehlich_2D_225_alpha3_l5_3.txt"
-LOAD_WEIGHTS = true
+LOAD_WEIGHTS = false
 MARKOVFILE = "MarkovChain.txt" # saving Markov Chain
 SAVE_MARKOV = false
 OCCFILE = "./test_replicas/fig/Froehlich_2D_225_alpha3_l5_3.pdf" # saving plot of final walker distribution
