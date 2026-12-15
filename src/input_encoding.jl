@@ -53,41 +53,53 @@ Base.show(io::IO, e::OccupationEncoding) =
     print(io, "OccupationEncoding(", e.size, ", C = 1)")
 
 """
-    MomentumEncoding(size, H; device = identity, kscale = nothing, occupation = true)
+    MomentumEncoding(size, H; device = identity, kscale = 10, occupation = true)
 
 Occupation input combined with the momentum of each mode, for momentum-space
-Hamiltonians (e.g. `FroehlichPolaron`). With `D` spatial dimensions:
+Hamiltonians (e.g. `FroehlichPolaron`). With `D` spatial dimensions and the
+scaled momenta `k̃ = k / kscale`:
 
 `occupation = true` (C = 1 + D channels)
 * `x[m, 1,   b] = n_m`
-* `x[m, 1+d, b] = n_m · k_{m,d}`      for d = 1 … D
+* `x[m, 1+d, b] = n_m · k̃_{m,d}`      for d = 1 … D
 
 `occupation = false` (C = D channels)
-* `x[m, d, b]   = n_m · k_{m,d}`      for d = 1 … D
+* `x[m, d, b]   = n_m · k̃_{m,d}`      for d = 1 … D
   (note: occupation of a mode with k = 0 is then invisible to the network)
 
-Momenta can divided by `kscale`. By default this scaling is set to 1. `device` must 
-be the same device function as used for the `Chain`.
+All channels are zero for an empty mode, so zero padding in a `Conv` layer acts
+like additional empty modes beyond the grid.
 
-The `n` (occupation) channel is filled by [`prepare_input!`](@ref) (including `input_scale_func`
-and normalisation); the `n·k` (momenta) channels are then built on the device by
-[`encode!`](@ref) from that n channel.
+`kscale` is a FIXED momentum scale, never derived from the grid size, so the same
+physical mode gets the same input on every grid (needed to transfer weights
+between different `M`). Choose it such that `|k̃| = O(1)` for the occupied modes;
+the inputs grow linearly towards the edges of the grid. `kscale` is part of the
+architecture signature, so weights trained with a different `kscale` are rejected
+on load.
+
+`device` must be the same device function as used for the `Chain`.
+
+The `n` (occupation) channel is filled by [`prepare_input!`](@ref) (including
+`input_scale_func` and normalisation); the `n·k̃` channels are then built on the
+device by [`encode!`](@ref) from that `n` channel.
 
 # Example
 ```julia
-enc = MomentumEncoding((4,4), H; device = device)          # C = 3: n, n·kx, n·ky
-model = Chain(enc, Conv((3,3), nchannels(enc)=>16, relu; batch=batch, device=device, pad=Zeros()), …;
+enc = MomentumEncoding((73,), H; device = device)               # C = 2: n, n·k̃, kscale = 10
+model = Chain(enc, Conv((5,), nchannels(enc)=>32, relu; batch=batch, device=device, pad=Zeros()), …;
               batch=batch, device=device)
 ```
 """
 struct MomentumEncoding{D,A,WN} <: InputEncoding     # WN::Bool: has plain n channel
     size::NTuple{D,Int}
-    K::A           # (M, D) scaled momenta on device: K[m, d] = k_d of mode m
-    MomentumEncoding{D,A,WN}(size::NTuple{D,Int}, K::A) where {D,A,WN} =
-        new{D,A,WN}(size, K)
+    K::A              # (M, D) mapped momenta on device: K[m, d] = k̃_d of mode m
+    kscale::Float32   # fixed physical momentum scale k_c used to build K
+    MomentumEncoding{D,A,WN}(size::NTuple{D,Int}, K::A, kscale::Float32) where {D,A,WN} =
+        new{D,A,WN}(size, K, kscale)
 end
+
 function MomentumEncoding(sz::NTuple{D,Int}, H; device::Function = identity,
-                          kscale = nothing, occupation::Bool = true) where {D}
+                          kscale = 10, occupation::Bool = true) where {D}
     hasproperty(H, :ks) ||
         error("MomentumEncoding needs a momentum-space Hamiltonian with `ks`, got $(typeof(H))")
     ks = H.ks
@@ -97,20 +109,21 @@ function MomentumEncoding(sz::NTuple{D,Int}, H; device::Function = identity,
     prod(sz) == M ||
         error("input size $sz has $(prod(sz)) sites but H has $M modes")
 
-    s = kscale === nothing ? 1f0 : Float32(kscale)    # default: raw H.ks values
+    kscale > 0 || error("kscale must be positive, got $kscale")
+    s = Float32(kscale)    # fixed physical momentum scale k_c
 
-    # K[m, d]: mode m is the same index as in onr(addr) and as site m of the grid
+    # K[m, d]: mode m is the site m of the grid (same index as in onr(addr))
     K = Matrix{Float32}(undef, M, D)
     for m in 1:M, d in 1:D
         K[m, d] = Float32(ks[m][d]) / s
     end
     Kd = device(K)
-    return MomentumEncoding{D,typeof(Kd),occupation}(sz, Kd)
+    return MomentumEncoding{D,typeof(Kd),occupation}(sz, Kd, s)
 end
 
 Base.show(io::IO, e::MomentumEncoding{D,A,WN}) where {D,A,WN} =
     print(io, "MomentumEncoding(", e.size, ", C = ", nchannels(e),
-          WN ? ": n, n·k)" : ": n·k)")
+          WN ? ": n, n·k̃" : ": n·k̃", ", kscale = ", e.kscale, ")")
 
 """
     NoEncoding(size; channels = 1)
@@ -167,7 +180,7 @@ _signature(e::OccupationEncoding) =
     "OccupationEncoding(grid=$(e.size), C=$(nchannels(e)))"
 
 _signature(e::MomentumEncoding{D,A,WN}) where {D,A,WN} =
-    "MomentumEncoding(grid=$(e.size), C=$(nchannels(e)), occupation=$(WN))"
+    "MomentumEncoding(grid=$(e.size), C=$(nchannels(e)), occupation=$(WN), kscale=$(e.kscale))"
 
 _signature(e::NoEncoding) =
     "NoEncoding(grid=$(e.size), C=$(nchannels(e)))"

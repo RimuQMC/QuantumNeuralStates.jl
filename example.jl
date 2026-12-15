@@ -19,7 +19,7 @@ N = 255 # number of particles
 # M = 10 # number of sites
 # addr = near_uniform(BoseFS{N,M}) # Rimu
 # H = HubbardReal1D{Float32}(addr; u=0.1) # Rimu
-M = 21 # number of sites
+M = 73 # number of sites
 addr = BoseFS{missing, M}()                                  # phonon vacuum, variable phonon number
 H    = FroehlichPolaron{Float32}(addr; D = 1, alpha = 3, l = 5, mode_cutoff=N)
 
@@ -32,20 +32,21 @@ act = relu
 pad = Zeros()
 input = OccupationEncoding((M,), H; device=device)
 model = Chain(input,
-              # Dense(nsites(input)*nchannels(input)=>100, tanh; batch=batch, device=device, layer_norm=true), 
-              # Dense(100=>100, tanh; batch=batch, device=device, layer_norm=true), 
-              # Dense(100=>100, tanh; batch=batch, device=device, layer_norm=true), 
-              # # Dense(50=>50, tanh; batch=batch, device=device, layer_norm=true), 
-              # Dense(100=>100, tanh; batch=batch, device=device, layer_norm=true), 
-              # Dense(100=>2*replic, (identity, tanh); batch=batch, device=device, init_scale=1);
+              Dense(nsites(input)*nchannels(input)=>50, tanh; batch=batch, device=device, layer_norm=true), 
+              Dense(50=>50, tanh; batch=batch, device=device, layer_norm=true), 
+              Dense(50=>50, tanh; batch=batch, device=device, layer_norm=true), 
+              # Dense(50=>50, tanh; batch=batch, device=device, layer_norm=true), 
+              Dense(50=>50, tanh; batch=batch, device=device, layer_norm=true), 
+              Dense(50=>2*replic, (identity, tanh); batch=batch, device=device, init_scale=1);
               # Dense(500=>1, identity; batch=batch, device=device); 
 
-              Conv((3,), nchannels(input)=>64, act; batch=batch, device=device, pad=pad),
-              Conv((3,), 64=>64, act; batch=batch, device=device, pad=pad),
-              Conv((3,), 64=>64, act; batch=batch, device=device, pad=pad),
-              Conv((3,), 64=>2*replic, identity; batch=batch, device=device, pad=pad),
-              Pool(:sum; device=device),
-              Dense(2*replic=>2*replic, (identity, tanh); batch=batch, device=device, init_scale=0.1);
+              # Conv((3,), nchannels(input)=>32, act; batch=batch, device=device, pad=pad),
+              # Conv((3,), 32=>32, act; batch=batch, device=device, pad=pad),
+              # Conv((3,), 32=>32, act; batch=batch, device=device, pad=pad),
+              # Conv((3,), 32=>32, act; batch=batch, device=device, pad=pad),
+              # Pool(:sum; device=device),
+              # Dense(32=>32, act; batch=batch, device=device),
+              # Dense(32=>2*replic, (identity, tanh); batch=batch, device=device, init_scale=0.1);
               batch=batch, device=device)
 
 ansatz = NeuralAnsatz(LogPsiSignTanh(), H, model; 
@@ -59,17 +60,33 @@ phases = [
         mode       = :energy,
         optimiser  = :minSR,
         vmc_sampler= :ctmc,
+        stop       = StopBuffer(var_thr=1000),
+        η          = 0.001f0,
+        λ          = 0.001f0,
+        d_tight    = 1f-1,
+        skip       = [(1, 20)],  # (epoch, B) → burnin B
+        # skip       = [(1, 20)],  # (epoch, B) → burnin B
+        # truncation = 3*3,
+        block_size = 10, 
+        block_min  = 1, 
+        patience   = 3,
+        max_epochs = 500,
+    ),
+    TrainingPhase(
+        mode       = :energy,
+        optimiser  = :minSR,
+        vmc_sampler= :ctmc,
         stop       = StopBuffer(var_thr=0.001),
         η          = 0.001f0,
         λ          = 0.001f0,
-        # d_loose    = 1f-1,
+        # d_tight    = 1f-2,
         skip       = [(1, 20)],  # (epoch, B) → burnin B
         # skip       = [(1, 20)],  # (epoch, B) → burnin B
         # truncation = 3*3,
         block_size = 10, 
         block_min  = 6, 
         patience   = 3,
-        max_epochs = 50,
+        max_epochs = 500,
     ),
 ]
 
@@ -82,14 +99,14 @@ phases = [
 # SAVE_MARKOV = false
 # OCCFILE = "./test_replicas/fig/example_walker_distro_alpha10_1.pdf" # saving plot of final walker distribution
 # OCC_PLOT = true
-SAVEFILE = "./test_replicas/weights/Froehlich_2D_225_alpha3_l5_3_test.txt"
-SAVE_WEIGHTS = false
-LOADFILE = "./test_replicas/weights/Froehlich_2D_225_alpha3_l5_3.txt"
+SAVEFILE = "./test_replicas/weights/Froehlich_1D_M73_test_MLP_1.txt"
+SAVE_WEIGHTS = true
+LOADFILE = "./test_replicas/weights/Froehlich_1D_M21_testocc_1.txt"
 LOAD_WEIGHTS = false
 MARKOVFILE = "MarkovChain.txt" # saving Markov Chain
 SAVE_MARKOV = false
-OCCFILE = "./test_replicas/fig/Froehlich_2D_225_alpha3_l5_3.pdf" # saving plot of final walker distribution
-OCC_PLOT = false
+OCCFILE = "./test_replicas/fig/Froehlich_1D_M73_test_MLP_1.pdf" # saving plot of final walker distribution
+OCC_PLOT = true
 
 # --------------------------------------------------------------------------------------------------------------------------------------
 # TRAINING LOOP

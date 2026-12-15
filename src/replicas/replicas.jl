@@ -110,7 +110,7 @@ function build_adj!(rep::Replicas, n_logψ, n_sign, grad_mask)
 end
 
 """
-    apply_replica_seed!(ansatz, seed, n_logψ, n_sign, grad_mask; κ_max = 100) -> seed
+    apply_replica_seed!(ansatz, seed, n_logψ, n_sign, grad_mask; κ_max = 1000) -> seed
 
 Turn the prefilled gradient seed (from [`init_gradient_seed!`](@ref)) into the seed
 of log|D| and apply the hard gradient mask. Must run after `init_gradient_seed!` and
@@ -125,18 +125,18 @@ Walkers whose final seed is non-finite or exceeds `κ_max` (close to a node) get
 zero seed and `grad_mask[b] = true`. Only the gradient mask is written; the energy
 mask `clipped` is not touched.
 """
-apply_replica_seed!(ansatz, seed, n_logψ, n_sign, grad_mask; κ_max = 100f0) =
+apply_replica_seed!(ansatz, seed, n_logψ, n_sign, grad_mask; κ_max = 1000f0) =
     apply_replica_seed!(ansatz.replicas, ansatz, seed, n_logψ, n_sign, grad_mask; κ_max)
 
 # ground state
-function apply_replica_seed!(::Nothing, ansatz, seed, n_logψ, n_sign, grad_mask; κ_max = 100f0)
+function apply_replica_seed!(::Nothing, ansatz, seed, n_logψ, n_sign, grad_mask; κ_max = 1000f0)
     backend = KernelAbstractions.get_backend(seed)
     _kernel_gs_condition!(backend)(seed, grad_mask, eltype(seed)(κ_max);
                                    ndrange = length(grad_mask))
     return seed
 end
 
-function apply_replica_seed!(rep::Replicas, ansatz, seed, n_logψ, n_sign, grad_mask; κ_max = 100f0)
+function apply_replica_seed!(rep::Replicas, ansatz, seed, n_logψ, n_sign, grad_mask; κ_max = 1000f0)
     S = ansatz.ansatz_type.num_outputs
     backend = KernelAbstractions.get_backend(seed)
     _kernel_replica_seed!(backend)(seed, grad_mask, n_logψ, n_sign, rep.Ψn_adj, rep.logdet,
