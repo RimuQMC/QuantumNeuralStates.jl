@@ -60,7 +60,7 @@ function run_training_loop(H, ansatz, addr, phases::Vector{TrainingPhase};
                            occfile::String = "occupation.png", occplot::Bool=false,
                            markovfile::String = "MarkovChain.txt" , markov::Bool = false)
 
-    @info "Hilbert space dimension: $(@sprintf("%.3e", dimension(H)))"
+    @info "Hilbert space dimension: $(@sprintf("%.3e", BigFloat(dimension(H))))"
 
     # --- initialise addresses ---------------------------------------
     addrs = if isfile(loadfile) && load
@@ -75,11 +75,11 @@ function run_training_loop(H, ansatz, addr, phases::Vector{TrainingPhase};
             addrs_random(H, addr, ansatz.model.batch; active = active_range, n_max=3)
         end
     else
+        # fill(addr, ansatz.model.batch) # fill whole batch with same starting address
         coupled = coupled_modes(H, addr)
         truncated = ansatz.truncation === nothing ? (1:num_modes(addr)) : ansatz.truncation.keep
         active_range = intersect(truncated, coupled)
         addrs_random(H, addr, ansatz.model.batch; active = active_range, n_max=3)
-        # fill(addr, ansatz.model.batch) # fill whole batch with same starting address
     end
     backend = KernelAbstractions.get_backend(ansatz.model.x)
     addrs_n = KernelAbstractions.allocate(backend, eltype(addrs), ansatz.model.batch)
@@ -161,7 +161,7 @@ function run_training_loop(H, ansatz, addr, phases::Vector{TrainingPhase};
         # build phase's optimiser buffer
         opt_symbol, opt_buf, vmc_symbol = _build_opt_buffer(phase, n_params, ansatz, var_track, s_track)
 
-        block = BlockStats()
+        block = BlockStats(ansatz.R)
         E_hist = Float32[]
         E_err_hist = Float32[]
         var_hist = Float32[]
@@ -186,7 +186,7 @@ function run_training_loop(H, ansatz, addr, phases::Vector{TrainingPhase};
                 ansatz.jacobian_statistics = tmp_jacobian_statistics
             end
 
-            E_mean, variance, last_addrs, acceptance, eta_eff =
+            E_mean, variance, last_addrs, acceptance, eta_eff, eig_energies =
                 _run_epoch(opt_symbol, vmc_symbol, opt_buf, jac_buf, vmc_buf, H, ansatz, addrs_n;
                            burnin=burnin, mode=phase.mode,
                            λ=phase.λ, η=η)
@@ -194,7 +194,7 @@ function run_training_loop(H, ansatz, addr, phases::Vector{TrainingPhase};
             eta_sum += eta_eff
             addrs_n = last_addrs
             last_accept = acceptance
-            push_epoch!(block, Array(E_mean)[1], Array(variance)[1])
+            push_epoch!(block, Array(E_mean)[1], Array(variance)[1], eig_energies)
 
             if markov
                 log_markov_chain(markovfile, addrs_n; start=false)
@@ -209,11 +209,11 @@ function run_training_loop(H, ansatz, addr, phases::Vector{TrainingPhase};
                     ansatz.jacobian_statistics = false
                 end
 
-                E_b, E_err_b, var_b = block_summary(block)
+                E_b, E_err_b, var_b, eig_b, eig_err_b = block_summary(block)
                 push!(E_hist, E_b)
                 push!(E_err_hist, E_err_b)
                 push!(var_hist, var_b)
-                block = BlockStats()
+                block = BlockStats(ansatz.R)
 
                 # --- η decrease schedule --------------------------------
                 if η_dec_idx > 0 && var_b < phase.η_decrease[η_dec_idx][1]
@@ -229,8 +229,13 @@ function run_training_loop(H, ansatz, addr, phases::Vector{TrainingPhase};
                         isnan(diff_E) ? 0.0 : diff_E,
                         isnan(diff_var) ? 0.0 : diff_var,
                         last_accept, eta_sum/phase.block_size)
+
+                for j in eachindex(eig_b)                       # only with replicas
+                    @printf("  E_%-2d %-18.10f %-12.2e\n", j - 1, eig_b[j], eig_err_b[j])
+                end
                 flush(stdout)
                 flush(stderr)
+                
                 eta_sum = 0f0
 
                 # if vmc_buf.block_idx >= phase.block_min
@@ -255,14 +260,14 @@ function run_training_loop(H, ansatz, addr, phases::Vector{TrainingPhase};
         append!(all_E_err, E_err_hist)
         append!(all_var, var_hist)
     end # phase loop
-    
-    if save
-        save_master(savefile, jac_buf.θ, addrs_n, ansatz)
-    end
 
     # final VMC energy estimate of trained NN 
     final_elocs_statistics!(last(phases).vmc_sampler, vmc_buf, jac_buf, H, addrs_n, ansatz;
                             occ_file=occfile, plot_occ=occplot)
+    
+    if save
+        save_master(savefile, jac_buf.θ, addrs_n, ansatz)
+    end
     
     return all_E, all_E_err, all_var, addrs_n
 end

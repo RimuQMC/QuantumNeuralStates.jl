@@ -62,52 +62,57 @@ end
 
 """
     adam(jacobian_buf, vmc_buf, adam_buf, H, ansatz, addrs_n; kwargs...)
-            -> E_mean, variance, last_addr, acceptance, eta_eff
+            -> E_mean, variance, last_addr, acceptance, eta_eff, eig_energies
 
-Apply Adam moment updates and performs gradient descent step for parameter optimisation.
+Apply Adam moment updates and perform a gradient-descent step for parameter optimisation.
+
+The parameter gradient is ``J g = \\sum_b g_b O_b`` with the per-walker gradients `O_b`
+and the loss vector `g` from [`apply_loss!`](@ref), built with the gradient weights
+(gradient mask applied). Since `E_mean` and `variance` come from the energy weights, `g`
+is centred, ``g \\leftarrow g - w^G \\sum_b g_b``, so that it is the covariance gradient
+over the gradient sample set (equivalent to centring `O_b`).
 
 # Arguments
-* `jacobian_buf`: holds all neccessary variables about jacobians and parameters.
-        See [`JacobianBuffer`](@ref).
-* `vmc_buffer`: holds result from VMC, especially local energies. See [`VMCBuffer`](@ref).
-* `adam_buf`: holds all necessary variables for `adam` optimisation step. 
-        See [`AdamBuffer`](@ref).
-* `H`: hamiltonian defined in Rimu.
-* `ansatz`: ansatz for evaluation of wave-function. See [`NeuralAnsatz`](@ref).
-* `addrs_n`: newly proposed addresses from VMC. those values are returned for next 
-        iteration.
+* `jacobian_buf`: holds all necessary variables about Jacobians and parameters.
+  See [`JacobianBuffer`](@ref).
+* `vmc_buf`: holds results from VMC, especially local energies. See [`VMCBuffer`](@ref).
+* `adam_buf`: holds all necessary variables for the `adam` optimisation step.
+  See [`AdamBuffer`](@ref).
+* `H`: Hamiltonian defined in Rimu.
+* `ansatz`: ansatz for evaluation of the wave function. See [`NeuralAnsatz`](@ref).
+* `addrs_n`: current walker addresses; the updated ones are returned for the next
+  iteration.
 
 # Keyword Arguments
-* `vmc`: symbol specifying what vmc sampler was chosen (default `:metropolis`). 
-        See [`vmc_sample!`](@ref).
-* `burnin`: number of thermalisation steps in VMC before update (default `100`). 
-        See [`vmc_energy`](@ref).
-* `mode`: symbol specifying what loss function is applied (default `:energy`). 
-        See [`apply_loss!`](@ref).
-* `λ`: no use here (default `0.001f0`).
-* `η`: learning rate for parameter update (default `0.001f0`).
+* `vmc`: VMC sampler (default `:metropolis`). See [`vmc_sample!`](@ref).
+* `burnin`: number of thermalisation steps in VMC before the update (default `100`).
+  See [`vmc_energy`](@ref).
+* `mode`: loss function (default `:energy`). See [`apply_loss!`](@ref).
+* `λ`: not used here (default `0.001f0`).
+* `η`: learning rate for the parameter update (default `0.001f0`).
 """
-function adam(jacobian_buf, vmc_buf, adam_buf, H, ansatz, addrs_n; 
-            vmc=:metropolis, burnin=100, mode=:energy, λ=0.001f0, η=0.001f0)
+function adam(jacobian_buf, vmc_buf, adam_buf, H, ansatz, addrs_n;
+              vmc=:metropolis, burnin=100, mode=:energy, λ=0.001f0, η=0.001f0)
 
-    E_mean, variance, last_addr, acceptance, weights = 
+    E_mean, variance, last_addr, acceptance, weights, weights_grad, J, eig_energies =
         vmc_energy(H, ansatz, addrs_n, vmc_buf, jacobian_buf;
-            vmc_sampler=vmc, burnin=burnin, mode=mode)
+                   vmc_sampler=vmc, burnin=burnin, mode=mode)
 
-
+    B = ansatz.B
     E_locs = vmc_buf.E_locs
-    g = vmc_buf.ham_diag    # reused buffer for gradients
+    g = view(vmc_buf.ham_diag, 1:B)     # (B,) loss vector
 
-    apply_loss!(g, E_locs, weights, E_mean, variance, mode)
+    apply_loss!(g, E_locs, weights_grad, E_mean, variance, mode)
+    g .-= weights_grad .* sum(g)        # centring: Σ_b g_b = 0 over the gradient sample set
 
-    θ  = jacobian_buf.θ
+    θ = jacobian_buf.θ
     Δθ = adam_buf.Δθ
 
-    mul!(Δθ, jacobian_buf.J, g, 1f0, 0f0)
-    adam_step!(adam_buf, Δθ) 
+    mul!(Δθ, J, g, 1f0, 0f0)            # Σ_b g_b O_b
+    adam_step!(adam_buf, Δθ)
 
     @. θ = θ - η * Δθ
     update!(ansatz, jacobian_buf, θ)
 
-    return E_mean, variance, last_addr, acceptance, η
+    return E_mean, variance, last_addr, acceptance, η, eig_energies
 end

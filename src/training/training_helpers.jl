@@ -1,38 +1,50 @@
 
 """
-    BlockStats(energies, variance)
+    BlockStats(J = 1)
 
-This structure acumulates each iteration's mean energy and variance.
+This structure accumulates each iteration's mean energy and variance, and for
+`J > 1` replicas also the individual energies from the diagonalized energy matrix
+(`eig[j]` holds the per-epoch values of state `j`, `j = 1` is the ground state).
 It is used in [`block_summary`](@ref) for statistics over block.
 """
 mutable struct BlockStats
-    energies::Vector{Float32}
-    variances::Vector{Float32}
+    energies::Vector{Float32}             # total energy (E_mean) per epoch
+    variances::Vector{Float32}            # variance per epoch
+    eig::Vector{Vector{Float32}}          # eig[j][epoch]; empty for J = 1
 end
-BlockStats() = BlockStats(Float32[], Float32[])
+BlockStats(J::Int = 1) = BlockStats(Float32[], Float32[],
+                                    J > 1 ? [Float32[] for _ in 1:J] : Vector{Float32}[])
 
 """
-    push_epoch!(bs::BlockStats, E, var)
+    push_epoch!(bs::BlockStats, E, var, eig = nothing)
 
-Record one epoch's energy and variance into `bs` [`BlockStats`](@ref).
+Record one epoch's energy and variance into `bs` [`BlockStats`](@ref), and with
+replicas also the individual energies `eig` (one per state).
 """
-function push_epoch!(bs::BlockStats, E, var)
-    push!(bs.energies, E)
-    push!(bs.variances, var)
+function push_epoch!(bs::BlockStats, E, var, eig = nothing)
+    push!(bs.energies, Float32(E))
+    push!(bs.variances, Float32(var))
+    if eig !== nothing
+        for j in eachindex(bs.eig)
+            push!(bs.eig[j], Float32(eig[j]))
+        end
+    end
 end
 
 """
     block_summary(bs::BlockStats)
-            -> E_mean, E_err, var_mean
+            -> E_mean, E_err, var_mean, eig_mean, eig_err
 
-This function calculates statistics of training data over blocks.
-""" 
+This function calculates statistics of training data over blocks. `eig_mean` and
+`eig_err` are vectors with one entry per state (empty without replicas).
+"""
 function block_summary(bs::BlockStats)
     E_mean = mean(bs.energies)
-    E_std = std(bs.energies)
-    E_err = E_std / sqrt(length(bs.energies))
+    E_err = std(bs.energies) / sqrt(length(bs.energies))
     var_mean = mean(bs.variances)
-    return E_mean, E_err, var_mean
+    eig_mean = mean.(bs.eig)
+    eig_err  = std.(bs.eig) ./ sqrt.(length.(bs.eig))
+    return E_mean, E_err, var_mean, eig_mean, eig_err
 end
 
 """
@@ -233,17 +245,18 @@ function _build_opt_buffer(phase, n_params, ansatz, var_track, s_track)
     d_loose = phase.d_loose
     d_tight = phase.d_tight
     ρ = phase.ρ
+    B = ansatz.B
 
-    if opt === :minSR return :minSR, minSRBuffer(ansatz.model.batch, n_params, ansatz; 
+    if opt === :minSR return :minSR, minSRBuffer(B, n_params, ansatz; 
                                                  velocity=false, β=0.9f0,  
                                                  d_loose=d_loose, d_tight=d_tight, ρ=ρ,
                                                  var_track=var_track, s_track=s_track), vmc
-    elseif opt === :minSR_momentum return :minSR, minSRBuffer(ansatz.model.batch, n_params, ansatz; 
+    elseif opt === :minSR_momentum return :minSR, minSRBuffer(B, n_params, ansatz; 
                                                               velocity=true,  β=0.9f0,
                                                               d_loose=d_loose, d_tight=d_tight, ρ=ρ,
                                                               var_track=var_track, s_track=s_track), vmc
-    elseif opt === :descent return :descent, DescentBuffer(ansatz.model.batch, n_params, ansatz), vmc
-    elseif opt === :adam return :adam, AdamBuffer(ansatz.model.batch, n_params, ansatz; 
+    elseif opt === :descent return :descent, DescentBuffer(B, n_params, ansatz), vmc
+    elseif opt === :adam return :adam, AdamBuffer(B, n_params, ansatz; 
                                                   β1=0.9f0, β2=0.999f0, ε=1f-3), vmc
     else error("Unknown optimiser: $opt")
     end

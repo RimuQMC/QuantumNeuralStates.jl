@@ -15,48 +15,73 @@ device = select_device()
 # -------------------------------------------------------------------
 # Quantum System
 # -------------------------------------------------------------------
-N = 10 # phonon cutoff per site
+N = 3 # number of particles
+# M = 10 # number of sites
+# addr = near_uniform(BoseFS{N,M}) # Rimu
+# H = HubbardReal1D{Float32}(addr; u=0.1) # Rimu
 M = 11 # number of sites
-addr = BoseFS{missing, M}() # Rimu
-H = FroehlichPolaron{Float32}(addr; D = 1, alpha = 2, l = 5, mode_cutoff=N) # Rimu
+addr = BoseFS{missing, M}()                                  # phonon vacuum, variable phonon number
+H    = FroehlichPolaron{Float32}(addr; D = 1, alpha = 3.0, l = 5, mode_cutoff=N)
 
 # -------------------------------------------------------------------
 # NN Model
 # -------------------------------------------------------------------
-batch = 1024
+replic = 2
+batch  = 1024*replic
 act = relu
 pad = Zeros()
-input = OccupationEncoding((11,), H; device=device)
+input = OccupationEncoding((M,), H; device=device)
+l_size = 64
 model = Chain(input,
-              # FCNN example
-              Dense(nsites(input)*nchannels(input)=>32, act; batch=batch, device=device), 
-              Dense(32=>32, act; batch=batch, device=device), 
-              Dense(32=>32, act; batch=batch, device=device), 
-              Dense(32=>1, identity; batch=batch, device=device); 
-
-              # CNN example
-              # Conv((3,3), nchannels(input)=>32, act; batch=batch, device=device, pad=pad),
-              # Conv((3,3), 32=>32, act; batch=batch, device=device, pad=pad),
-              # Conv((3,3), 32=>32, act; batch=batch, device=device, pad=pad),
-              # Conv((3,3), 32=>1, identity; batch=batch, device=device, pad=pad),
-              # Pool(:sum; device=device),
-              # Dense(1=>1, identity; batch=batch, device=device, init_scale=0.1);
-
+              Dense(nsites(input)*nchannels(input)=>l_size, act; batch=batch, device=device), 
+              Dense(l_size=>l_size, act; batch=batch, device=device), 
+              Dense(l_size=>l_size, act; batch=batch, device=device), 
+              Dense(l_size=>l_size, act; batch=batch, device=device), 
+              Dense(l_size=>2*replic, (identity, tanh); batch=batch, device=device, init_scale=0.1);
               batch=batch, device=device)
 
-ansatz = NeuralAnsatz(LogPsi(), H, model, batch) # NN ansatz for wave-function
+              # Conv((3,), nchannels(input)=>32, act; batch=batch, device=device, pad=pad),
+              # Conv((3,), 32=>32, act; batch=batch, device=device, pad=pad),
+              # Conv((3,), 32=>32, act; batch=batch, device=device, pad=pad),
+              # Conv((3,), 32=>32, act; batch=batch, device=device, pad=pad),
+              # Pool(:sum; device=device),
+              # Dense(32=>32, act; batch=batch, device=device),
+              # Dense(32=>2*replic, (identity, tanh); batch=batch, device=device, init_scale=0.1);
+
+ansatz = NeuralAnsatz(LogPsiSignTanh(), H, model; 
+                      input_scale_func=identity, mean_field=false, replicas=replic)
 
 # -------------------------------------------------------------------
 # ALL TRAINING VARIABLES
 # -------------------------------------------------------------------
 phases = [
+    # TrainingPhase(
+    #     mode       = :energy,
+    #     optimiser  = :minSR,
+    #     vmc_sampler= :ctmc,
+    #     stop       = StopBuffer(var_thr=1000),
+    #     η          = 0.001f0,
+    #     λ          = 0.001f0,
+    #     d_tight    = 1f-1,
+    #     skip       = [(1, 20)],  # (epoch, B) → burnin B
+    #     # skip       = [(1, 20)],  # (epoch, B) → burnin B
+    #     # truncation = 3*3,
+    #     block_size = 10, 
+    #     block_min  = 1, 
+    #     patience   = 3,
+    #     max_epochs = 500,
+    # ),
     TrainingPhase(
         mode       = :energy,
-        optimiser  = :adam,
+        optimiser  = :minSR,
         vmc_sampler= :metropolis,
-        stop       = StopBuffer(var_thr=1000),
+        stop       = StopBuffer(accept_thr=0.05),
         η          = 0.001f0,
-        skip       = [(1, 50)],  # (epoch, B) → burnin B
+        λ          = 0.001f0,
+        # d_tight    = 1f-2,
+        skip       = [(1, 20)],  # (epoch, B) → burnin B
+        # skip       = [(1, 20)],  # (epoch, B) → burnin B
+        # truncation = 3*3,
         block_size = 10, 
         block_min  = 6, 
         patience   = 3,
@@ -66,25 +91,36 @@ phases = [
         mode       = :energy,
         optimiser  = :minSR,
         vmc_sampler= :ctmc,
-        stop       = StopBuffer(var_thr=0.5),
-        η          = 0.01f0,
+        stop       = StopBuffer(var_thr=0.001),
+        η          = 0.001f0,
+        λ          = 0.001f0,
+        # d_tight    = 1f-2,
         skip       = [(1, 20)],  # (epoch, B) → burnin B
-        η_decrease = [(1, 0.1)], # (var_thr, factor), if var < thr → η *= factor
+        # skip       = [(1, 20)],  # (epoch, B) → burnin B
+        # truncation = 3*3,
         block_size = 10, 
         block_min  = 6, 
         patience   = 3,
-        max_epochs = 300,
+        max_epochs = 1000,
     ),
 ]
 
 # filename where learned weights (and inputs) will be stored AND if I want to load saved weights (and inputs)
-SAVEFILE = "./weights/example.txt"
+# SAVEFILE = "./test_replicas/weights/test_replicas4mf_alpha10_1.txt"
+# SAVE_WEIGHTS = true
+# LOADFILE = "./test_replicas/weights/test_replicas4mf_alpha10_1.txt"
+# LOAD_WEIGHTS = false
+# MARKOVFILE = "MarkovChain.txt" # saving Markov Chain
+# SAVE_MARKOV = false
+# OCCFILE = "./test_replicas/fig/example_walker_distro_alpha10_1.pdf" # saving plot of final walker distribution
+# OCC_PLOT = true
+SAVEFILE = "./test_replicas/weights/sign_test_noMF_rep2.txt"
 SAVE_WEIGHTS = true
-LOADFILE = ""
+LOADFILE = "./test_replicas/weights/sign_test_noMF.txt"
 LOAD_WEIGHTS = false
 MARKOVFILE = "MarkovChain.txt" # saving Markov Chain
 SAVE_MARKOV = false
-OCCFILE = "./fig/example_walker_distro.pdf" # saving plot of final walker distribution
+OCCFILE = "./test_replicas/fig/sign_test_noMF_rep2.pdf" # saving plot of final walker distribution
 OCC_PLOT = true
 
 # --------------------------------------------------------------------------------------------------------------------------------------
