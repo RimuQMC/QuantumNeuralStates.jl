@@ -2,7 +2,7 @@
 
 """
     ctmc_sample!(vmc_buf, jacobian_buf, hamiltonian, addrs_n, ansatz;
-                 eclamp=true, κ_max = 1000f0)
+                 eclamp=true, κ_max = 1f5)
         -> new_addrs, E_locs, weights, weights_grad, grads_n, acc
 
 Perform one step of the lazy Continuous-Time Monte Carlo (CTMC) sampler for VMC.
@@ -60,7 +60,7 @@ In that case `E_locs`, `weights` and `weights_grad` are **not** computed, and th
 contents are meaningless.
 """
 function ctmc_sample!(vmc_buf, jacobian_buf, hamiltonian, addrs_n, ansatz;
-                      eclamp::Bool = true, κ_max = 1000f0)               
+                      eclamp::Bool = true, κ_max = 1f5)               
     rep = ansatz.replicas
     B = ansatz.B                                                        
 

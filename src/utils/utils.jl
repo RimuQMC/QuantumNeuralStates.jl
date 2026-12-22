@@ -244,6 +244,9 @@ function final_elocs_statistics!(vmc_sampler, vmc_buf, jac_buf, H, addrs, ansatz
     E_t = Vector{Float64}(undef, n_iter)    # time series of weighted batch means
     E_jt = J > 1 ? Matrix{Float64}(undef, J, n_iter) : nothing    # per-state energies
     E_acc = J > 1 ? zeros(Float64, J, J) : nothing                # Σ_t Ē_t (host)
+
+    n_complex = 0                           # NEW! measurements whose Ē has complex eigenvalues
+
     M = num_modes(first(Array(addrs)))
     N_all = Int[]                           # raw total occupation of every walker sample
     n_mode = zeros(Float64, M)              # summed occupation per mode
@@ -277,6 +280,9 @@ function final_elocs_statistics!(vmc_sampler, vmc_buf, jac_buf, H, addrs, ansatz
 
         if J > 1
             E_acc .+= Array(rep.E_mat)
+
+            n_complex += eltype(eigvals(Array(rep.E_mat))) <: Complex   # NEW! count complex Ē
+
             E_jt[:, t] .= diagonalize_energies!(ansatz)            # E_0, E_1, … of this measurement
         end
     end
@@ -297,7 +303,24 @@ function final_elocs_statistics!(vmc_sampler, vmc_buf, jac_buf, H, addrs, ansatz
 
         # averaged energy matrix → final energies and U (left in rep.U for saving)
         copyto!(rep.E_mat, eltype(rep.E_mat).(E_acc ./ n_iter))
-        E_final = diagonalize_energies!(ansatz)     
+        # E_final = diagonalize_energies!(ansatz; warn=true)     
+
+        Ē = Array(rep.E_mat)                                       # NEW! averaged matrix on host
+        println("\nAveraged energy matrix Ē:")                    # NEW!
+        display(Ē)                                                 # NEW!
+        println("eigvals(Ē) (raw)  = ", eigvals(Ē))                # NEW! before real(): complex parts
+        println("complex in single measurements: $n_complex / $n_iter")   # NEW!
+
+        E_final = diagonalize_energies!(ansatz; warn = true)       # NEW! warn = true
+        println("E_final           = ", E_final)                   # NEW!
+        println("gaps              = ", diff(E_final))             # NEW! E_1 − E_0, E_2 − E_1, …
+        println("threshold E0 + ω  = ", E_final[1] + 1.0)          # NEW! ω = 1.0 (omega in H)
+
+        U = Array(rep.U)                                           # NEW! final U (the one saved)
+        println("U (columns = states):")                           # NEW!
+        display(U)                                                 # NEW!
+        println("cond(U)           = ", cond(U))                   # NEW! ≫ 10 → strong cancellation
+        println("α (centering)     = ", Array(rep.logψ_centering)) # NEW! saved together with U
     end
 
     # raw counts per total occupation N

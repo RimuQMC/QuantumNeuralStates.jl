@@ -3,6 +3,8 @@ module QuantumNeuralStates
 using LinearAlgebra
 using NNlib: tanh, relu, sigmoid, identity, tanh_fast, sigmoid_fast, gelu
 using Rimu
+using Rimu: @pack!, @unpack
+using StaticArrays
 using Gutzwiller
 using Printf
 using Statistics

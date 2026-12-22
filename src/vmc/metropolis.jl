@@ -1,7 +1,7 @@
 
 """
     metropolis_sample!(vmc_buf, jacobian_buf, hamiltonian, addrs_n, ansatz;
-                       eclamp=true, κ_max=1000f0)
+                       eclamp=true, κ_max=1f5)
         -> new_addrs, E_locs, weights, weights_grad, grads_n, acc
 
 Perform one step of the Metropolis–Hastings (MCMC) sampler for VMC, with or without
@@ -58,7 +58,7 @@ advanced; `E_locs`, `weights` and `weights_grad` are **not** computed and their 
 are meaningless.
 """
 function metropolis_sample!(vmc_buf, jacobian_buf, hamiltonian, addrs_n, ansatz;
-                            eclamp::Bool = true, κ_max = 1000f0)
+                            eclamp::Bool = true, κ_max = 1f5)
     rep = ansatz.replicas
     B = ansatz.B
 

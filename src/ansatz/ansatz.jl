@@ -2,6 +2,7 @@
 # using Rimu
 # using KernelAbstractions
 # using GPUArraysCore: @allowscalar
+# using SVector
 
 """
     NeuralAnsatz(ansatz_type, hamiltonian, model, batch_size; kwargs...) <: Gutzwiller.AbstractAnsatz             
@@ -106,6 +107,7 @@ mutable struct NeuralAnsatz{T<:Real,TH<:Real,A,H,AT<:AnsatzType,M,XA<:AbstractAr
     addrs_device::GR        # addrs collection (n,1)
     vals_device::GC         # (out_dim, n) network outputs 
     off_device::AI          # (1,) tmp needed for multi_compute_logψ!
+    spectral_state_id::Int  # state index for excited states inside FCIQMC IS
 
     # helper functions for Input preparation
     input_scale_func::F
@@ -167,11 +169,12 @@ function NeuralAnsatz(ansatz_type::AnsatzType, hamiltonian, model;
     # Rimu Important Sampling stuff
     addrs_buffer = A[]
     result_buffer = TH[]
-    result_dict = Dict{A, TH}()
+    result_dict = Dict{A, SVector{R,TH}}()
     addrs_device = GPUGrowRowBuffer(backend, A, 1, (1,))
     vals_device = GPUGrowColumnBuffer(backend, T, (out_dim,), 1)
     off_device = KernelAbstractions.zeros(backend, Int32, 1)
     first_iter = true
+    spectral_state_id = 1
     XA = typeof(addrs_buffer)
     XR = typeof(result_buffer)
     D = typeof(result_dict)
@@ -220,7 +223,7 @@ function NeuralAnsatz(ansatz_type::AnsatzType, hamiltonian, model;
     return NeuralAnsatz{T,TH,A,H,AT,M,XA,XR,D,GR,GC,AI,F,MN,MFB,MF,TR,RP,NS,JS}(
                 ansatz_type, hamiltonian, model, B, logψ_centering,
                 addrs_buffer, result_buffer, result_dict, first_iter, 
-                addrs_device, vals_device, off_device,
+                addrs_device, vals_device, off_device, spectral_state_id,
                 input_scale_func, max_norm, normalisation, multiforward_buffer, 
                 meanfield, trun, R, rep, neuron_statistics, jacobian_statistics)
 end

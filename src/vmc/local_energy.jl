@@ -303,7 +303,7 @@ so no NaN can enter the weighted average.
 end
 
 """
-    diagonalize_energies!(ansatz; imag_tol = 1e-4) -> energies
+    diagonalize_energies!(ansatz; imag_tol = 1e-4, warn = false) -> energies
 
 Diagonalize the energy matrix ``\\bar E \\approx S^{-1}H`` currently stored in
 `rep.E_mat` (copied to the host, J×J). Returns the individual energies
@@ -328,31 +328,33 @@ It is used in two ways:
    swap order.
 
 For close or degenerate eigenvalues the real, non-symmetric ``\\bar E`` can give complex
-pairs; if ``\\max|\\mathrm{Im}| > `` `imag_tol` ``\\cdot`` scale, a warning is issued: the
-energies are approximated by the real parts, but `U` is unreliable.
+pairs. The energies are then approximated by the real parts, but `U` is unreliable.
+With `warn = true`, a warning (including all eigenvalues) is issued if
+``\\max|\\mathrm{Im}| > `` `imag_tol` ``\\cdot`` scale.
 
 # Note
-At the beginning of training the complex error is triggered naturally (NN is learning
-raw structure from random init). Point is that this should not be triggered at the end
-of training!
+At the beginning of training complex pairs appear naturally (the NN is still learning
+the raw structure from a random init), so the per-step calls use the default
+`warn = false`. Use `warn = true` for the final, averaged diagonalization in
+[`final_elocs_statistics!`](@ref): there it should not be triggered.
 """
-diagonalize_energies!(ansatz) = diagonalize_energies!(ansatz.replicas)
+diagonalize_energies!(ansatz; kwargs...) = diagonalize_energies!(ansatz.replicas; kwargs...)
 
-diagonalize_energies!(::Nothing) = nothing
+diagonalize_energies!(::Nothing; kwargs...) = nothing
 
-function diagonalize_energies!(rep::Replicas; imag_tol=1e-4)
+function diagonalize_energies!(rep::Replicas; imag_tol = 1e-4, warn::Bool = false)
     F = eigen!(Array(rep.E_mat))                # J×J on the host (small allocation)
     vals = F.values
 
     # real non-symmetric Ē can give a complex pair for close/degenerate eigenvalues;
     # the real parts of those eigenvectors are then not eigenvectors → U unreliable
-    if eltype(vals) <: Complex
+    if warn && eltype(vals) <: Complex
         im_max = maximum(v -> abs(imag(v)), vals)
         scale  = max(one(im_max), maximum(v -> abs(real(v)), vals))
-        # if im_max > imag_tol * scale
-        #     @warn "diagonalize_energies!: complex eigenvalues (max |Im| = $im_max); " *
-        #           "energies ≈ real parts, but U is unreliable (near-degenerate states / noise)"
-        # end
+        if im_max > imag_tol * scale
+            @warn "diagonalize_energies!: complex eigenvalues (max |Im| = $im_max); " *
+                  "energies ≈ real parts, but U is unreliable (near-degenerate states / noise)" vals
+        end
     end
 
     perm = sortperm(real.(vals))
